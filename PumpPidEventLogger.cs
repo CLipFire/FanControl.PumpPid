@@ -1,8 +1,10 @@
 ﻿using System;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace FanControl.PumpPid
 {
@@ -16,14 +18,29 @@ namespace FanControl.PumpPid
     }
 
     /// <summary>
-    /// Потокобезопасный и межпроцессно-безопасный логгер событий PID-регулятора
-    /// с автоматической ротацией лог-файла (> 512 КБ) и защитой от дублей [CONFIG_CHANGE].
+    /// Потокобезопасный логгер событий PID-регулятора с атомарным кросс-сессионным дописыванием
+    /// (FILE_APPEND_DATA + FileShare.ReadWrite|Delete), ретрай-ротацией (> 512 КБ) и защитой от дублей [CONFIG_CHANGE].
     /// Используется совместно библиотекой плагина (FanControl.PumpPid.dll) и конфигуратором (PumpPidConfigurator.exe).
     /// </summary>
     public sealed class PumpPidEventLogger
     {
         public const long MaxLogFileBytes = 524288; // 512 KB
-        private const string LogMutexName = @"LocalFanControl_PumpPid_LogMutex";
+
+        private const uint FileAppendData = 0x0004;
+        private const uint SynchronizeAccess = 0x00100000;
+        private const uint ShareReadWriteDelete = 0x00000001 | 0x00000002 | 0x00000004;
+        private const uint OpenAlwaysDisposition = 4;
+        private const uint FileAttributeNormalFlag = 0x80;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
 
         private readonly Action<string> _pluginLogSink;
         private readonly string _logFilePath;
@@ -78,36 +95,13 @@ namespace FanControl.PumpPid
 
                 lock (_fileLock)
                 {
-                    using (Mutex mutex = new Mutex(false, LogMutexName))
+                    if (category == PidEventCategory.ConfigChange && IsDuplicateLastConfigChange(_logFilePath, payload))
                     {
-                        bool acquired = false;
-                        try
-                        {
-                            try
-                            {
-                                acquired = mutex.WaitOne(1500);
-                            }
-                            catch (AbandonedMutexException)
-                            {
-                                acquired = true;
-                            }
-
-                            if (category == PidEventCategory.ConfigChange && IsDuplicateLastConfigChange(_logFilePath, payload))
-                            {
-                                return;
-                            }
-
-                            RotateLogFileIfNeeded(_logFilePath);
-                            File.AppendAllText(_logFilePath, line, Encoding.UTF8);
-                        }
-                        finally
-                        {
-                            if (acquired)
-                            {
-                                try { mutex.ReleaseMutex(); } catch { }
-                            }
-                        }
+                        return;
                     }
+
+                    TryRotateLogFileIfNeeded(_logFilePath);
+                    AppendTextSharedWithRetry(_logFilePath, line);
                 }
             }
             catch
@@ -115,20 +109,75 @@ namespace FanControl.PumpPid
             }
         }
 
-        private static void RotateLogFileIfNeeded(string logFilePath)
+        /// <summary>
+        /// Дописывает строку в конец файла атомарно, в том числе при одновременной записи из другой сессии
+        /// (служба FanControl.Service в Session 0 и PumpPidConfigurator.exe в Session 1).
+        /// Хэндл открывается с FILE_APPEND_DATA: ОС сама дописывает данные в конец файла, поэтому устаревшее
+        /// смещение не может затереть чужую строку (в отличие от FileMode.Append, который запоминает позицию
+        /// на момент открытия и пишет по ней).
+        /// </summary>
+        private static void AppendTextSharedWithRetry(string logFilePath, string line)
         {
-            if (!File.Exists(logFilePath))
-                return;
-
-            FileInfo fi = new FileInfo(logFilePath);
-            if (fi.Length > MaxLogFileBytes)
+            byte[] data = Encoding.UTF8.GetBytes(line);
+            for (int attempt = 0; attempt < 6; attempt++)
             {
-                string oldPath = logFilePath + ".old";
-                if (File.Exists(oldPath))
+                try
                 {
-                    File.Delete(oldPath);
+                    using (SafeFileHandle handle = CreateFileW(
+                        logFilePath,
+                        FileAppendData | SynchronizeAccess,
+                        ShareReadWriteDelete,
+                        IntPtr.Zero,
+                        OpenAlwaysDisposition,
+                        FileAttributeNormalFlag,
+                        IntPtr.Zero))
+                    {
+                        if (handle.IsInvalid)
+                        {
+                            throw new IOException("CreateFile failed with Win32 error " +
+                                Marshal.GetLastWin32Error().ToString(CultureInfo.InvariantCulture));
+                        }
+
+                        using (FileStream fs = new FileStream(handle, FileAccess.Write, 4096, false))
+                        {
+                            fs.Write(data, 0, data.Length);
+                            fs.Flush();
+                        }
+                    }
+                    return;
                 }
-                File.Move(logFilePath, oldPath);
+                catch
+                {
+                    Thread.Sleep(20);
+                }
+            }
+        }
+
+        private static void TryRotateLogFileIfNeeded(string logFilePath)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    if (!File.Exists(logFilePath))
+                        return;
+
+                    FileInfo fi = new FileInfo(logFilePath);
+                    if (fi.Length <= MaxLogFileBytes)
+                        return;
+
+                    string oldPath = logFilePath + ".old";
+                    if (File.Exists(oldPath))
+                    {
+                        File.Delete(oldPath);
+                    }
+                    File.Move(logFilePath, oldPath);
+                    return;
+                }
+                catch
+                {
+                    Thread.Sleep(25);
+                }
             }
         }
 
@@ -143,7 +192,7 @@ namespace FanControl.PumpPid
                 if (!File.Exists(logFilePath))
                     return false;
 
-                using (FileStream fs = new FileStream(logFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (FileStream fs = new FileStream(logFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
                     if (fs.Length == 0)
                         return false;

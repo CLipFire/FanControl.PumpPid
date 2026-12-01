@@ -8,6 +8,10 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>FanControl.PumpPid</AssemblyName>
     <RootNamespace>FanControl.PumpPid</RootNamespace>
+    <!-- Версия плагина: 1.1.0 — работа в headless-службе FanControl -->
+    <Version>1.1.0</Version>
+    <FileVersion>1.1.0.0</FileVersion>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
     <FanControlDir>C:\Program Files\FanControl</FanControlDir>
     <AutoCopyToPlugins>true</AutoCopyToPlugins>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>

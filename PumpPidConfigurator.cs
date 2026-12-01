@@ -10,6 +10,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace FanControl.PumpPid.Configurator
 {
@@ -461,6 +462,7 @@ namespace FanControl.PumpPid.Configurator
 
         private Button _btnApply;
         private Label _lblTelHeader;
+        private Label _lblConnStatus;
         private Label _lblOscHeader;
         private Button _btnClearSel;
 
@@ -503,6 +505,9 @@ namespace FanControl.PumpPid.Configurator
         private float _lastOutPct;
         private string _lastActiveSensor = string.Empty;
         private string _lastUpdatedAt = string.Empty;
+        private string _lastHostProcess = string.Empty;
+        private bool _lastIsServiceMode;
+        private bool _isTelemetryFresh;
         private string _lastSavedTimeStr = string.Empty;
         private DateTime _lastComboRefreshUtc = DateTime.MinValue;
         private long _lastLogFileLength = -1;
@@ -790,9 +795,13 @@ namespace FanControl.PumpPid.Configurator
             Panel pnlTelemetry = CreateCardPanel(rightX, yRight, rightW, 108);
             pnlTelemetry.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
 
-            _lblTelHeader = CreateLabel("ТЕЛЕМЕТРИЯ РЕАЛЬНОГО ВРЕМЕНИ ИЗ FANCONTROL", 14, 8, 420, 18,
+            _lblTelHeader = CreateLabel("ТЕЛЕМЕТРИЯ FANCONTROL", 14, 8, 250, 18,
                 new Font("Segoe UI", 8.5f, FontStyle.Bold), Color.FromArgb(56, 189, 248));
             pnlTelemetry.Controls.Add(_lblTelHeader);
+
+            _lblConnStatus = CreateLabel("○ Ожидание FanControl...", 270, 8, 252, 18,
+                new Font("Segoe UI", 8.2f, FontStyle.Bold), Color.FromArgb(251, 191, 36));
+            pnlTelemetry.Controls.Add(_lblConnStatus);
 
             // Переключатель языка RU | EN в правом верхнем углу карточки телеметрии
             Label lblLangTag = CreateLabel("Lang:", 530, 8, 42, 18,
@@ -982,7 +991,7 @@ namespace FanControl.PumpPid.Configurator
                 _chkFileLogging.Text = "Log events to file (PumpPidEvents.log)";
 
                 _btnApply.Text = "APPLY SETTINGS TO FANCONTROL (INSTANT HOT-RELOAD)";
-                _lblTelHeader.Text = "LIVE TELEMETRY FROM FANCONTROL";
+                _lblTelHeader.Text = "FANCONTROL LIVE TELEMETRY";
                 _lblOscHeader.Text = "TRANSIENT OSCILLOSCOPE";
                 _btnClearSel.Text = "Reset Measure";
             }
@@ -1011,7 +1020,7 @@ namespace FanControl.PumpPid.Configurator
                 _chkFileLogging.Text = "Запись лога событий в файл (PumpPidEvents.log)";
 
                 _btnApply.Text = "ПРИМЕНИТЬ НАСТРОЙКИ К FANCONTROL (МГНОВЕННО)";
-                _lblTelHeader.Text = "ТЕЛЕМЕТРИЯ РЕАЛЬНОГО ВРЕМЕНИ ИЗ FANCONTROL";
+                _lblTelHeader.Text = "ТЕЛЕМЕТРИЯ FANCONTROL";
                 _lblOscHeader.Text = "ОСЦИЛЛОГРАФ ПЕРЕХОДНЫХ ПРОЦЕССОВ";
                 _btnClearSel.Text = "Сброс замера";
             }
@@ -1064,6 +1073,27 @@ namespace FanControl.PumpPid.Configurator
 
         private void UpdateLiveTelemetryLabels()
         {
+            if (_lblConnStatus != null)
+            {
+                if (_isTelemetryFresh)
+                {
+                    string host = string.IsNullOrEmpty(_lastHostProcess)
+                        ? (_lastIsServiceMode ? "FanControl.Service" : "FanControl")
+                        : _lastHostProcess;
+                    _lblConnStatus.ForeColor = Color.FromArgb(52, 211, 153);
+                    _lblConnStatus.Text = _isEnglish
+                        ? ("● Connected: " + host)
+                        : ("● Подключено: " + host);
+                }
+                else
+                {
+                    _lblConnStatus.ForeColor = Color.FromArgb(251, 191, 36);
+                    _lblConnStatus.Text = _isEnglish
+                        ? "○ Waiting for FanControl..."
+                        : "○ Ожидание FanControl...";
+                }
+            }
+
             if (string.IsNullOrEmpty(_lastUpdatedAt))
             {
                 _lblLiveOutput.Text = _isEnglish ? "Pump: --.- %" : "Помпа: --.- %";
@@ -1378,13 +1408,13 @@ namespace FanControl.PumpPid.Configurator
         {
             try
             {
-                // Если файл статуса отсутствует или не обновлялся более 2.5 секунд — проверяем путь к запущенному процессу FanControl.exe
+                // Если файл статуса отсутствует или не обновлялся более 3.0 секунд — проверяем путь к запущенным процессам FanControl / FanControl.Service
                 bool statusMissingOrStale = !File.Exists(_statusPath);
                 if (!statusMissingOrStale)
                 {
                     try
                     {
-                        statusMissingOrStale = (DateTime.UtcNow - File.GetLastWriteTimeUtc(_statusPath)).TotalSeconds > 2.5;
+                        statusMissingOrStale = (DateTime.UtcNow - File.GetLastWriteTimeUtc(_statusPath)).TotalSeconds > 3.0;
                     }
                     catch
                     {
@@ -1402,8 +1432,12 @@ namespace FanControl.PumpPid.Configurator
                         SetPluginsDirectory(detected);
                         UnblockDownloadedFilesInFolder(detected);
                         LoadConfigIntoUi();
+                        statusMissingOrStale = !File.Exists(_statusPath) ||
+                            (DateTime.UtcNow - File.GetLastWriteTimeUtc(_statusPath)).TotalSeconds > 3.0;
                     }
                 }
+
+                _isTelemetryFresh = !statusMissingOrStale;
 
                 if (!_hasLoadedConfig && File.Exists(_configPath))
                 {
@@ -1426,10 +1460,14 @@ namespace FanControl.PumpPid.Configurator
                         string activeSensor = ReadJsonString(json, "ActiveSensor", "");
                         string updatedAt = ReadJsonString(json, "UpdatedAt", "");
                         long updatedAtUnixMs = ReadJsonLong(json, "UpdatedAtUnixMs", 0L);
+                        string hostProcess = ReadJsonString(json, "HostProcess", "");
+                        bool isSvcMode = ReadJsonBool(json, "IsServiceMode", false);
 
                         _lastOutPct = outPct;
                         _lastActiveSensor = activeSensor;
                         _lastUpdatedAt = updatedAt;
+                        _lastHostProcess = hostProcess;
+                        _lastIsServiceMode = isSvcMode;
 
                         _lblLiveTemp.Text = string.Format(CultureInfo.InvariantCulture, "{0:F1} °C", actualTemp);
                         UpdateLiveTelemetryLabels();
@@ -1484,6 +1522,10 @@ namespace FanControl.PumpPid.Configurator
                         _forceNextComboRefresh = false;
                     }
                 }
+                else
+                {
+                    UpdateLiveTelemetryLabels();
+                }
 
                 // Читаем только последние 8 КБ лог-файла и только при изменении его размера/времени записи
                 if (File.Exists(_logPath))
@@ -1506,7 +1548,7 @@ namespace FanControl.PumpPid.Configurator
         {
             try
             {
-                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
                     if (fs.Length == 0) return string.Empty;
                     long startPos = Math.Max(0L, fs.Length - tailBytes);
@@ -1645,65 +1687,223 @@ namespace FanControl.PumpPid.Configurator
             }
         }
 
-        /// <summary>
-        /// Автоматически находит папку FanControlPlugins по запущенному процессу FanControl.exe
-        /// (использует Win32 QueryFullProcessImageName с правами PROCESS_QUERY_LIMITED_INFORMATION,
-        /// поэтому работает даже если FanControl запущен от имени Администратора, а конфигуратор — обычно).
-        /// </summary>
-        private static string TryGetRunningFanControlPluginsDir()
+        private static void AddPluginsCandidatesFromExePath(string exePath, List<string> candidates)
         {
+            if (string.IsNullOrEmpty(exePath)) return;
             try
             {
-                Process[] procs = Process.GetProcessesByName("FanControl");
-                for (int i = 0; i < procs.Length; i++)
+                string fcDir = Path.GetDirectoryName(exePath);
+                if (string.IsNullOrEmpty(fcDir)) return;
+
+                string directPlugins = Path.Combine(fcDir, "Plugins");
+                if (Directory.Exists(directPlugins))
                 {
-                    string exePath = null;
+                    AddUniqueDir(candidates, directPlugins);
+                }
+
+                DirectoryInfo parent = Directory.GetParent(fcDir);
+                if (parent != null)
+                {
+                    string parentPlugins = Path.Combine(parent.FullName, "Plugins");
+                    if (Directory.Exists(parentPlugins))
+                    {
+                        AddUniqueDir(candidates, parentPlugins);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void AddUniqueDir(List<string> list, string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return;
+            string norm = dir.TrimEnd('\\', '/');
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (string.Equals(list[i], norm, StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+            list.Add(norm);
+        }
+
+        private static string ExtractExePathFromCommandLine(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return null;
+            string trimmed = raw.Trim();
+            if (trimmed.StartsWith("\"", StringComparison.Ordinal))
+            {
+                int endQuote = trimmed.IndexOf('\"', 1);
+                if (endQuote > 1)
+                {
+                    return trimmed.Substring(1, endQuote - 1);
+                }
+            }
+
+            int exeIdx = trimmed.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+            if (exeIdx > 0)
+            {
+                return trimmed.Substring(0, exeIdx + 4).Trim('\"');
+            }
+            return trimmed.Trim('\"');
+        }
+
+        private static string PickBestPluginsDir(List<string> candidates, bool requirePluginFiles)
+        {
+            string bestDir = null;
+            DateTime bestStatusUtc = DateTime.MinValue;
+            int bestPriority = -1;
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                string dir = candidates[i];
+                if (!Directory.Exists(dir)) continue;
+
+                string statusFile = Path.Combine(dir, "PumpPidLiveStatus.json");
+                string dllFile = Path.Combine(dir, "FanControl.PumpPid.dll");
+                string cfgFile = Path.Combine(dir, "PumpPidConfig.json");
+
+                int priority = 0;
+                DateTime statusUtc = DateTime.MinValue;
+
+                if (File.Exists(statusFile))
+                {
                     try
                     {
-                        if (procs[i].MainModule != null)
-                        {
-                            exePath = procs[i].MainModule.FileName;
-                        }
+                        statusUtc = File.GetLastWriteTimeUtc(statusFile);
+                        double ageSec = (DateTime.UtcNow - statusUtc).TotalSeconds;
+                        priority = (ageSec <= 10.0) ? 4 : 3;
                     }
                     catch
                     {
+                        priority = 2;
                     }
+                }
+                else if (File.Exists(dllFile))
+                {
+                    priority = 2;
+                }
+                else if (File.Exists(cfgFile))
+                {
+                    priority = 1;
+                }
 
-                    if (string.IsNullOrEmpty(exePath))
+                if (requirePluginFiles && priority < 1)
+                {
+                    continue;
+                }
+
+                if (priority > bestPriority ||
+                    (priority == bestPriority && statusUtc > bestStatusUtc))
+                {
+                    bestPriority = priority;
+                    bestStatusUtc = statusUtc;
+                    bestDir = dir;
+                }
+            }
+
+            return bestDir;
+        }
+
+        /// <summary>
+        /// Автоматически находит папку FanControlPlugins по запущенным процессам FanControl.Service / FanControl
+        /// и по записям служб Windows в реестре (работает даже без прав администратора, когда служба запущена от LocalSystem).
+        /// </summary>
+        private static string TryGetRunningFanControlPluginsDir()
+        {
+            var candidates = new List<string>();
+            string[] processNames = new[] { "FanControl.Service", "FanControl" };
+
+            for (int pIdx = 0; pIdx < processNames.Length; pIdx++)
+            {
+                try
+                {
+                    Process[] procs = Process.GetProcessesByName(processNames[pIdx]);
+                    for (int i = 0; i < procs.Length; i++)
                     {
-                        IntPtr hProc = IntPtr.Zero;
+                        string exePath = null;
                         try
                         {
-                            // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-                            hProc = OpenProcess(0x1000, false, procs[i].Id);
-                            if (hProc != IntPtr.Zero)
+                            if (procs[i].MainModule != null)
                             {
-                                var sb = new StringBuilder(1024);
-                                int cap = sb.Capacity;
-                                if (QueryFullProcessImageName(hProc, 0, sb, ref cap))
-                                {
-                                    exePath = sb.ToString();
-                                }
+                                exePath = procs[i].MainModule.FileName;
                             }
                         }
                         catch
                         {
                         }
-                        finally
+
+                        if (string.IsNullOrEmpty(exePath))
                         {
-                            if (hProc != IntPtr.Zero) CloseHandle(hProc);
+                            IntPtr hProc = IntPtr.Zero;
+                            try
+                            {
+                                // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                                hProc = OpenProcess(0x1000, false, procs[i].Id);
+                                if (hProc != IntPtr.Zero)
+                                {
+                                    var sb = new StringBuilder(1024);
+                                    int cap = sb.Capacity;
+                                    if (QueryFullProcessImageName(hProc, 0, sb, ref cap))
+                                    {
+                                        exePath = sb.ToString();
+                                    }
+                                }
+                            }
+                            catch
+                            {
+                            }
+                            finally
+                            {
+                                if (hProc != IntPtr.Zero) CloseHandle(hProc);
+                            }
+                        }
+
+                        if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                        {
+                            AddPluginsCandidatesFromExePath(exePath, candidates);
                         }
                     }
+                }
+                catch
+                {
+                }
+            }
 
-                    if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+            // Резервный поиск пути службы FanControl* через реестр Windows (доступно обычному пользователю на чтение)
+            try
+            {
+                using (RegistryKey servicesKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services", false))
+                {
+                    if (servicesKey != null)
                     {
-                        string fcDir = Path.GetDirectoryName(exePath);
-                        if (!string.IsNullOrEmpty(fcDir))
+                        string[] subKeys = servicesKey.GetSubKeyNames();
+                        for (int i = 0; i < subKeys.Length; i++)
                         {
-                            string pluginsDir = Path.Combine(fcDir, "Plugins");
-                            if (Directory.Exists(pluginsDir))
+                            if (subKeys[i].IndexOf("FanControl", StringComparison.OrdinalIgnoreCase) < 0)
+                                continue;
+
+                            try
                             {
-                                return pluginsDir;
+                                using (RegistryKey svcKey = servicesKey.OpenSubKey(subKeys[i], false))
+                                {
+                                    if (svcKey != null)
+                                    {
+                                        object rawImg = svcKey.GetValue("ImagePath");
+                                        if (rawImg != null)
+                                        {
+                                            string imgPath = ExtractExePathFromCommandLine(Environment.ExpandEnvironmentVariables(rawImg.ToString()));
+                                            if (!string.IsNullOrEmpty(imgPath))
+                                            {
+                                                AddPluginsCandidatesFromExePath(imgPath, candidates);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            catch
+                            {
                             }
                         }
                     }
@@ -1712,7 +1912,8 @@ namespace FanControl.PumpPid.Configurator
             catch
             {
             }
-            return null;
+
+            return PickBestPluginsDir(candidates, false);
         }
 
         private static string ResolveFanControlPluginsFolder(string[] args)
@@ -1723,7 +1924,7 @@ namespace FanControl.PumpPid.Configurator
                 return args[0];
             }
 
-            // 2. Автоматический поиск по запущенному в памяти процессу FanControl.exe (наивысший приоритет, чтобы не читать старый файл из другой папки)
+            // 2. Автоматический поиск по запущенным процессам FanControl.Service / FanControl и службе Windows
             string runningPluginsDir = TryGetRunningFanControlPluginsDir();
             if (!string.IsNullOrEmpty(runningPluginsDir))
             {
@@ -1731,18 +1932,23 @@ namespace FanControl.PumpPid.Configurator
             }
 
             string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+            var fallbackCandidates = new List<string>();
 
-            // 3. Если сам .exe лежит прямо внутри папки FanControlPlugins (рядом с родительским FanControl.exe)
+            // 3. Если сам .exe лежит прямо внутри папки FanControlPlugins (рядом с родительским FanControl.exe или FanControl.Service.exe)
             DirectoryInfo parentDir = Directory.GetParent(baseDir);
-            if (parentDir != null && File.Exists(Path.Combine(parentDir.FullName, "FanControl.exe")))
+            if (parentDir != null &&
+                (File.Exists(Path.Combine(parentDir.FullName, "FanControl.exe")) ||
+                 File.Exists(Path.Combine(parentDir.FullName, "FanControl.Service.exe"))))
             {
-                return baseDir;
+                AddUniqueDir(fallbackCandidates, baseDir);
             }
 
-            // 4. Если .exe лежит в корневой папке FanControl рядом с FanControl.exe
-            if (File.Exists(Path.Combine(baseDir, "FanControl.exe")) && Directory.Exists(Path.Combine(baseDir, "Plugins")))
+            // 4. Если .exe лежит в корневой папке FanControl рядом с FanControl.exe / FanControl.Service.exe
+            if ((File.Exists(Path.Combine(baseDir, "FanControl.exe")) ||
+                 File.Exists(Path.Combine(baseDir, "FanControl.Service.exe"))) &&
+                Directory.Exists(Path.Combine(baseDir, "Plugins")))
             {
-                return Path.Combine(baseDir, "Plugins");
+                AddUniqueDir(fallbackCandidates, Path.Combine(baseDir, "Plugins"));
             }
 
             // 5. Проверка стандартных путей установки FanControl
@@ -1751,18 +1957,19 @@ namespace FanControl.PumpPid.Configurator
                 @"C:\Program Files\FanControl\Plugins",
                 @"C:\Program Files (x86)\FanControl\Plugins",
                 @"D:\Program Files\FanControl\Plugins",
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "FanControl", "Plugins")
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "FanControl", "Plugins"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FanControl", "Plugins")
             };
             for (int i = 0; i < commonDirs.Length; i++)
             {
-                if (Directory.Exists(commonDirs[i]) &&
-                    (File.Exists(Path.Combine(commonDirs[i], "FanControl.PumpPid.dll")) || File.Exists(Path.Combine(commonDirs[i], "PumpPidConfig.json"))))
+                if (Directory.Exists(commonDirs[i]))
                 {
-                    return commonDirs[i];
+                    AddUniqueDir(fallbackCandidates, commonDirs[i]);
                 }
             }
 
-            return baseDir;
+            string picked = PickBestPluginsDir(fallbackCandidates, true);
+            return !string.IsNullOrEmpty(picked) ? picked : baseDir;
         }
 
         private static bool IsRunningAsAdministrator()
@@ -1782,24 +1989,50 @@ namespace FanControl.PumpPid.Configurator
             return false;
         }
 
-        private static bool NeedsElevationForDirectory(string dir)
+        /// <summary>
+        /// Проверяет реальное право записи в каталог Plugins (если установщик уже выдал права Users:Modify,
+        /// запрос UAC не требуется и VirtualStore не включается).
+        /// </summary>
+        private static bool CanWriteToDirectory(string dir)
         {
-            if (string.IsNullOrEmpty(dir)) return false;
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+            string probeName = ".pumppid_acl_probe_" + Guid.NewGuid().ToString("N") + ".tmp";
+            string probePath = Path.Combine(dir, probeName);
             try
             {
-                string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-                string pf64 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-                if ((!string.IsNullOrEmpty(pf86) && dir.StartsWith(pf86, StringComparison.OrdinalIgnoreCase)) ||
-                    (!string.IsNullOrEmpty(pf64) && dir.StartsWith(pf64, StringComparison.OrdinalIgnoreCase)) ||
-                    dir.IndexOf("Program Files", StringComparison.OrdinalIgnoreCase) >= 0)
+                using (FileStream fs = new FileStream(probePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
-                    return true;
+                    fs.WriteByte(0x20);
                 }
+
+                // Проверяем, не перенаправил ли Windows UAC VirtualStore запись в %LOCALAPPDATA%VirtualStore
+                bool redirectedToVirtualStore = false;
+                try
+                {
+                    string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                    if (!string.IsNullOrEmpty(localAppData) && dir.Length > 3 && dir[1] == ':')
+                    {
+                        string relDir = dir.Substring(3);
+                        string vsProbe = Path.Combine(Path.Combine(localAppData, "VirtualStore"), Path.Combine(relDir, probeName));
+                        if (File.Exists(vsProbe))
+                        {
+                            redirectedToVirtualStore = true;
+                            try { File.Delete(vsProbe); } catch { }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                try { File.Delete(probePath); } catch { }
+                return !redirectedToVirtualStore;
             }
             catch
             {
+                try { if (File.Exists(probePath)) File.Delete(probePath); } catch { }
+                return false;
             }
-            return false;
         }
 
         [STAThread]
@@ -1810,10 +2043,10 @@ namespace FanControl.PumpPid.Configurator
 
             string dir = ResolveFanControlPluginsFolder(args);
 
-            // Если FanControl установлен в C:Program Files (x86)FanControl, перезапускаем конфигуратор от имени Администратора,
-            // чтобы Windows UAC VirtualStore не изолировал конфигуратор от реальных файлов PumpPidLiveStatus.json и PumpPidConfig.json
+            // Запрашиваем UAC-повышение прав ТОЛЬКО если фактическая проверка показала отсутствие прав записи в папку Plugins
+            // (если Install-Plugin.ps1 уже выдал права Users:Modify, конфигуратор открывается мгновенно без окна UAC).
             bool alreadyTriedElevate = args != null && args.Length > 1 && string.Equals(args[1], "--no-elevate", StringComparison.OrdinalIgnoreCase);
-            if (!alreadyTriedElevate && !IsRunningAsAdministrator() && NeedsElevationForDirectory(dir))
+            if (!alreadyTriedElevate && !IsRunningAsAdministrator() && !CanWriteToDirectory(dir))
             {
                 try
                 {

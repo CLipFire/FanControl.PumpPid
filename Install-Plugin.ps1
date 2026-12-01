@@ -46,16 +46,49 @@ foreach ($srcFile in $RequiredSourceFiles) {
 
 $FanControlDir = "C:\Program Files\FanControl"
 
-# 1. Locate the user's FanControl installation directory (where FanControl.exe lives)
-$fcProc = Get-Process -Name "FanControl" -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($fcProc -and $fcProc.Path) {
-    $detectedDir = Split-Path -Parent $fcProc.Path
-    if (Test-Path (Join-Path $detectedDir "FanControl.Plugins.dll")) {
-        $FanControlDir = $detectedDir
+# 1. Locate the user's FanControl installation directory (supporting both FanControl.Service and FanControl.exe)
+foreach ($procName in @("FanControl.Service", "FanControl")) {
+    $fcProc = Get-Process -Name $procName -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($fcProc -and $fcProc.Path) {
+        $detectedDir = Split-Path -Parent $fcProc.Path
+        if (Test-Path (Join-Path $detectedDir "FanControl.Plugins.dll")) {
+            $FanControlDir = $detectedDir
+            break
+        }
+        $parentDetected = Split-Path -Parent $detectedDir
+        if ($parentDetected -and (Test-Path (Join-Path $parentDetected "FanControl.Plugins.dll"))) {
+            $FanControlDir = $parentDetected
+            break
+        }
     }
 }
 
-if (-not (Test-Path (Join-Path $FanControlDir "FanControl.exe"))) {
+if (-not (Test-Path (Join-Path $FanControlDir "FanControl.Plugins.dll"))) {
+    try {
+        $svcRegKeys = Get-ChildItem -Path "HKLM:\SYSTEM\CurrentControlSet\Services" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like "*FanControl*" }
+        foreach ($rk in $svcRegKeys) {
+            $img = (Get-ItemProperty -Path $rk.PSPath -Name "ImagePath" -ErrorAction SilentlyContinue).ImagePath
+            if ($img) {
+                $cleanExe = ($img -replace '^"([^"]+)".*$', '$1' -replace '^([^\s]+\.exe).*$', '$1').Trim('"')
+                $cleanExe = [Environment]::ExpandEnvironmentVariables($cleanExe)
+                if (Test-Path $cleanExe) {
+                    $svcDir = Split-Path -Parent $cleanExe
+                    if (Test-Path (Join-Path $svcDir "FanControl.Plugins.dll")) {
+                        $FanControlDir = $svcDir
+                        break
+                    }
+                    $svcParent = Split-Path -Parent $svcDir
+                    if ($svcParent -and (Test-Path (Join-Path $svcParent "FanControl.Plugins.dll"))) {
+                        $FanControlDir = $svcParent
+                        break
+                    }
+                }
+            }
+        }
+    } catch {}
+}
+
+if (-not (Test-Path (Join-Path $FanControlDir "FanControl.Plugins.dll"))) {
     try {
         $taskInfo = Get-ScheduledTask -TaskName "*Fan*Control*" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($taskInfo) {
@@ -167,40 +200,93 @@ try {
 
     Stop-Process -Name "PumpPidConfigurator" -Force -ErrorAction SilentlyContinue
 
-    $WasFanControlRunning = $null -ne (Get-Process -Name "FanControl" -ErrorAction SilentlyContinue)
+    # Detect running FanControl Windows Service(s) and desktop/tray client before replacing DLL
+    $RunningFanServices = @()
+    try {
+        $RunningFanServices = @(Get-Service -ErrorAction SilentlyContinue | Where-Object {
+            ($_.Name -like "FanControl*" -or $_.DisplayName -like "FanControl*") -and
+            ($_.Status -eq "Running" -or $_.Status -eq "StartPending")
+        })
+    } catch {}
+
+    $WasFanControlClientRunning = $null -ne (Get-Process -Name "FanControl" -ErrorAction SilentlyContinue)
     $FanControlExePath = Join-Path $FanControlDir "FanControl.exe"
     $TargetPluginDll = Join-Path $PluginsDir "FanControl.PumpPid.dll"
 
+    $StoppedServices = @()
     try {
-        Copy-Item -Path $BuiltDll.FullName -Destination $TargetPluginDll -Force -ErrorAction Stop
-    } catch {
-        Write-Host "[!] FanControl is currently locking FanControl.PumpPid.dll. Closing FanControl temporarily to update..." -ForegroundColor Yellow
-        Stop-Process -Name "FanControl" -Force -ErrorAction SilentlyContinue
-        for ($waitAttempt = 0; $waitAttempt -lt 15; $waitAttempt++) {
-            if (-not (Get-Process -Name "FanControl" -ErrorAction SilentlyContinue)) {
-                break
+        if ($RunningFanServices.Count -gt 0) {
+            Write-Host "[!] Stopping FanControl Windows Service(s) to safely update FanControl.PumpPid.dll..." -ForegroundColor Yellow
+            foreach ($svc in $RunningFanServices) {
+                # Record service name BEFORE stopping so it is guaranteed to be restarted even if WaitForStatus times out
+                $StoppedServices += $svc.Name
+                try {
+                    Stop-Service -Name $svc.Name -Force -ErrorAction Stop
+                    $svc.WaitForStatus("Stopped", (New-TimeSpan -Seconds 10))
+                } catch {
+                    Write-Host "    [!] Stop-Service warning for $($svc.Name): $($_.Exception.Message)" -ForegroundColor Yellow
+                }
             }
-            Start-Sleep -Milliseconds 300
+            Stop-Process -Name "FanControl.Service" -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 400
         }
-        Start-Sleep -Milliseconds 400
-        Copy-Item -Path $BuiltDll.FullName -Destination $TargetPluginDll -Force -ErrorAction Stop
-    }
 
-    if ($WasFanControlRunning -and (Test-Path $FanControlExePath) -and -not (Get-Process -Name "FanControl" -ErrorAction SilentlyContinue)) {
-        Write-Host "      Restarting FanControl.exe..." -ForegroundColor Cyan
-        Start-Process -FilePath $FanControlExePath -WorkingDirectory $FanControlDir
-    }
+        try {
+            Copy-Item -Path $BuiltDll.FullName -Destination $TargetPluginDll -Force -ErrorAction Stop
+        } catch {
+            Write-Host "[!] FanControl is currently locking FanControl.PumpPid.dll. Closing FanControl processes temporarily to update..." -ForegroundColor Yellow
+            Stop-Process -Name "FanControl.Service" -Force -ErrorAction SilentlyContinue
+            Stop-Process -Name "FanControl" -Force -ErrorAction SilentlyContinue
+            for ($waitAttempt = 0; $waitAttempt -lt 15; $waitAttempt++) {
+                $stillRunning = (Get-Process -Name "FanControl" -ErrorAction SilentlyContinue) -or (Get-Process -Name "FanControl.Service" -ErrorAction SilentlyContinue)
+                if (-not $stillRunning) {
+                    break
+                }
+                Start-Sleep -Milliseconds 300
+            }
+            Start-Sleep -Milliseconds 400
+            Copy-Item -Path $BuiltDll.FullName -Destination $TargetPluginDll -Force -ErrorAction Stop
+        }
 
-    if (Test-Path $TempGuiExe) {
-        Copy-Item -Path $TempGuiExe -Destination (Join-Path $PluginsDir "PumpPidConfigurator.exe") -Force
-    }
+        if (Test-Path $TempGuiExe) {
+            Copy-Item -Path $TempGuiExe -Destination (Join-Path $PluginsDir "PumpPidConfigurator.exe") -Force
+        }
 
-    $DestJson = Join-Path $PluginsDir "PumpPidConfig.json"
-    if (-not (Test-Path $DestJson)) {
-        Copy-Item -Path (Join-Path $TempBuildDir "PumpPidConfig.json") -Destination $DestJson -Force
-    }
+        $DestJson = Join-Path $PluginsDir "PumpPidConfig.json"
+        if (-not (Test-Path $DestJson)) {
+            Copy-Item -Path (Join-Path $TempBuildDir "PumpPidConfig.json") -Destination $DestJson -Force
+        }
 
-    Get-ChildItem -LiteralPath $PluginsDir -Filter "*PumpPid*" | Unblock-File -ErrorAction SilentlyContinue
+        Get-ChildItem -LiteralPath $PluginsDir -Filter "*PumpPid*" | Unblock-File -ErrorAction SilentlyContinue
+
+        # Remove any stale Windows VirtualStore shadow files from earlier non-elevated runs
+        # (Plugins folder ACL stays protected/read-only for standard users to prevent DLL-hijacking privilege escalation on LocalSystem service)
+        try {
+            if ($env:LOCALAPPDATA -and $PluginsDir.Length -gt 3 -and $PluginsDir[1] -eq ':') {
+                $relPlugins = $PluginsDir.Substring(3)
+                $vsPluginsDir = Join-Path (Join-Path $env:LOCALAPPDATA "VirtualStore") $relPlugins
+                if (Test-Path $vsPluginsDir) {
+                    Get-ChildItem -LiteralPath $vsPluginsDir -Filter "*PumpPid*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } catch {}
+    } finally {
+        # Always restart stopped FanControl Windows Service(s) first, then tray/desktop client if it was running
+        foreach ($svcName in $StoppedServices) {
+            try {
+                Write-Host "      Restarting Windows Service '$svcName'..." -ForegroundColor Cyan
+                Start-Service -Name $svcName -ErrorAction Stop
+                (Get-Service -Name $svcName).WaitForStatus("Running", (New-TimeSpan -Seconds 10))
+            } catch {
+                Write-Host "      [!] Could not restart service '$svcName': $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+        }
+
+        if ($WasFanControlClientRunning -and (Test-Path $FanControlExePath) -and -not (Get-Process -Name "FanControl" -ErrorAction SilentlyContinue)) {
+            Write-Host "      Restarting FanControl client..." -ForegroundColor Cyan
+            Start-Process -FilePath $FanControlExePath -WorkingDirectory $FanControlDir
+        }
+    }
 
     $InstalledExe = Join-Path $PluginsDir "PumpPidConfigurator.exe"
     $ShortcutPath = $null
@@ -247,4 +333,3 @@ try {
         Remove-Item -LiteralPath $TempBuildDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
-

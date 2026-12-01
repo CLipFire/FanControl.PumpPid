@@ -309,6 +309,7 @@ namespace FanControl.PumpPid
         private readonly List<DiscoveredTempSensor> _discoveredSensors = new List<DiscoveredTempSensor>();
         private DateTime _pluginStartUtc = DateTime.UtcNow;
         private DateTime _lastDiscoveryUtc = DateTime.MinValue;
+        private DateTime _lastConfigPollUtc = DateTime.MinValue;
         private DateTime _lastTelemetryWriteUtc = DateTime.MinValue;
         private DateTime _lastSeenConfigWriteUtc = DateTime.MinValue;
         private DateTime? _sensorLostSinceUtc;
@@ -316,6 +317,9 @@ namespace FanControl.PumpPid
         private bool _hadValidSensorSinceStart;
         private int _discoveryGeneration;
         private List<FieldInfo>? _cachedFanControlStaticFields;
+        private int _cachedAssemblyCount = -1;
+        private string _hostProcessName = "FanControl";
+        private bool _isServiceMode;
         private string _configFilePath = string.Empty;
         private string _statusFilePath = string.Empty;
         private string _lastLoggedActiveSensor = string.Empty;
@@ -370,6 +374,17 @@ namespace FanControl.PumpPid
             _configManager = new PumpPidConfigManager(_configFilePath, _eventLogger);
             _configManager.Initialize();
 
+            try
+            {
+                _hostProcessName = Process.GetCurrentProcess().ProcessName ?? "FanControl";
+            }
+            catch
+            {
+                _hostProcessName = "FanControl";
+            }
+            _isServiceMode = !Environment.UserInteractive ||
+                _hostProcessName.IndexOf("Service", StringComparison.OrdinalIgnoreCase) >= 0;
+
             var cfg = _configManager.Current;
             float startBase = cfg.IsAutoMode ? cfg.SafeOutputPercent : cfg.ManualOutputPercent;
             float startOutput = BumplessPidController.Clamp(startBase, cfg.MinOutputPercent, cfg.MaxOutputPercent);
@@ -379,7 +394,9 @@ namespace FanControl.PumpPid
                 PidEventCategory.SettlingTime,
                 string.Format(
                     CultureInfo.InvariantCulture,
-                    "Plugin initialized. Target sensor: '{0}', Range=[{1:F0}..{2:F0}%], Setpoint={3:F1}°C",
+                    "Plugin initialized in {0} ({1} mode). Target sensor: '{2}', Range=[{3:F0}..{4:F0}%], Setpoint={5:F1}°C",
+                    _hostProcessName,
+                    _isServiceMode ? "Service/Headless" : "Desktop",
                     cfg.SourceSensorId, cfg.MinOutputPercent, cfg.MaxOutputPercent, cfg.SetpointCelsius));
         }
 
@@ -434,8 +451,9 @@ namespace FanControl.PumpPid
             bool forceRescan = false;
 
             // Проверяем, не сохранил ли пользователь новые настройки или не нажал ли "Обновить список" в PumpPidConfigurator.exe
-            if ((nowUtc - _lastTelemetryWriteUtc).TotalSeconds >= 0.45)
+            if ((nowUtc - _lastConfigPollUtc).TotalSeconds >= 0.45)
             {
+                _lastConfigPollUtc = nowUtc;
                 _configManager.CheckForExternalUpdates();
                 if (!string.IsNullOrEmpty(_configFilePath) && File.Exists(_configFilePath))
                 {
@@ -593,7 +611,7 @@ namespace FanControl.PumpPid
 
             _pidOutputTempProxy?.SetOutput(outputPercent);
 
-            if ((nowUtc - _lastTelemetryWriteUtc).TotalSeconds >= 0.45)
+            if (forceRescan || (nowUtc - _lastTelemetryWriteUtc).TotalSeconds >= 1.0)
             {
                 _lastTelemetryWriteUtc = nowUtc;
                 WriteLiveTelemetryStatus(actualTemp, activeSensorLabel, outputPercent, cfg);
@@ -907,7 +925,13 @@ namespace FanControl.PumpPid
                     primaryQueue.Enqueue(new KeyValuePair<object, string>(_container, "container"));
                 }
 
-                // Фаза 1: Application.Current (FanControl.App)
+                // В сервисном режиме _logger (IPluginLogger) часто связан с DI-контейнером FanControl.Service
+                if (_logger != null)
+                {
+                    primaryQueue.Enqueue(new KeyValuePair<object, string>(_logger, "logger"));
+                }
+
+                // Фаза 1A: Application.Current (FanControl.App в настольном WPF-режиме)
                 foreach (Assembly asm in assemblies)
                 {
                     string asmName = asm.GetName().Name ?? string.Empty;
@@ -963,6 +987,43 @@ namespace FanControl.PumpPid
                     catch { }
                 }
 
+                // Фаза 1B: Headless Windows Service корни (System.ServiceProcess.ServiceBase -> WindowsServiceLifetime / FanControl.Service -> IHost / IServiceProvider)
+                foreach (Assembly asm in assemblies)
+                {
+                    string asmName = asm.GetName().Name ?? string.Empty;
+                    if (!asmName.StartsWith("System.ServiceProcess", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    try
+                    {
+                        Type? svcBaseType = asm.GetType("System.ServiceProcess.ServiceBase", false);
+                        if (svcBaseType != null)
+                        {
+                            foreach (FieldInfo sf in svcBaseType.GetFields(BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public))
+                            {
+                                try
+                                {
+                                    object? val = sf.GetValue(null);
+                                    if (val == null) continue;
+                                    if (val is Delegate del)
+                                    {
+                                        if (del.Target != null && !IsSkippableObject(del.Target))
+                                        {
+                                            primaryQueue.Enqueue(new KeyValuePair<object, string>(del.Target, "serviceBase"));
+                                        }
+                                    }
+                                    else if (!IsSkippableObject(val))
+                                    {
+                                        primaryQueue.Enqueue(new KeyValuePair<object, string>(val, "serviceBase"));
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
                 int totalSteps = RunSensorDiscoveryBfs(primaryQueue, visited, 2500, sw, maxScanMs, generation, nowUtc, out bool hitTimeBudget, out bool phase1Truncated);
 
                 // Считаем, сколько датчиков увидено в текущем поколении на Фазе 1,
@@ -978,17 +1039,26 @@ namespace FanControl.PumpPid
                 bool ranPhase2 = false;
                 bool phase2Truncated = false;
 
-                // Фаза 2: добираем статические сервисы FanControl.*, если Фаза 1 нашла < 3 датчиков, запрошен forceFullScan или в реестре остались ненайденные привязки
+                // Фаза 2: добираем статические поля сборок FanControl.* и входной сборки (включая FanControl.Service),
+                // не вызывая произвольные геттеры свойств (backing-поля автосвойств уже входят в BindingFlags.NonPublic).
                 if (!hitTimeBudget && (seenInPhase1 < 3 || forceFullScan || hasUnseenRegistryBindings) && sw.ElapsedMilliseconds < maxScanMs)
                 {
                     ranPhase2 = true;
                     var staticQueue = new Queue<KeyValuePair<object, string>>();
 
-                    // Кэшируем статические FieldInfo сборок FanControl.*, проверяя бюджет времени (<= 35 мс) на каждом шаге
+                    // Инвалидируем кэш статических FieldInfo при изменении набора загруженных сборок
+                    if (_cachedAssemblyCount != assemblies.Length)
+                    {
+                        _cachedFanControlStaticFields = null;
+                    }
+
+                    // Кэшируем статические поля сборок FanControl.* и EntryAssembly, проверяя бюджет времени (<= 35 мс)
                     if (_cachedFanControlStaticFields == null)
                     {
                         var discoveredFields = new List<FieldInfo>();
                         bool cacheAbortedByBudget = false;
+                        Assembly? entryAsm = null;
+                        try { entryAsm = Assembly.GetEntryAssembly(); } catch { }
 
                         foreach (Assembly asm in assemblies)
                         {
@@ -999,8 +1069,11 @@ namespace FanControl.PumpPid
                             }
 
                             string asmName = asm.GetName().Name ?? string.Empty;
-                            if (!asmName.StartsWith("FanControl", StringComparison.OrdinalIgnoreCase) ||
-                                asmName.Equals("FanControl.PumpPid", StringComparison.OrdinalIgnoreCase))
+                            bool isEntry = entryAsm != null && ReferenceEquals(asm, entryAsm);
+                            bool isFanControlAsm = asmName.StartsWith("FanControl", StringComparison.OrdinalIgnoreCase) &&
+                                !asmName.Equals("FanControl.PumpPid", StringComparison.OrdinalIgnoreCase);
+
+                            if (!isFanControlAsm && !isEntry)
                             {
                                 continue;
                             }
@@ -1026,7 +1099,7 @@ namespace FanControl.PumpPid
                                     }
 
                                     Type t = types[ti];
-                                    if (t == null || t.Name.StartsWith("<", StringComparison.Ordinal))
+                                    if (t == null || t.IsGenericTypeDefinition || t.Name.StartsWith("<", StringComparison.Ordinal))
                                         continue;
 
                                     foreach (FieldInfo sf in t.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
@@ -1053,6 +1126,7 @@ namespace FanControl.PumpPid
                         else
                         {
                             _cachedFanControlStaticFields = discoveredFields;
+                            _cachedAssemblyCount = assemblies.Length;
                         }
                     }
 
@@ -1366,6 +1440,9 @@ namespace FanControl.PumpPid
                 sb.AppendLine("{");
                 sb.AppendLine($"  \"UpdatedAt\": \"{DateTime.Now:HH:mm:ss.fff}\",");
                 sb.AppendLine($"  \"UpdatedAtUnixMs\": {utcMs.ToString(CultureInfo.InvariantCulture)},");
+                sb.AppendLine($"  \"HostProcess\": \"{PumpPidConfigManager.EscapeString(_hostProcessName)}\",");
+                sb.AppendLine($"  \"IsServiceMode\": {(_isServiceMode ? "true" : "false")},");
+                sb.AppendLine($"  \"IsSensorLost\": {(_isSensorLost ? "true" : "false")},");
                 sb.AppendLine($"  \"ActiveSensor\": \"{PumpPidConfigManager.EscapeString(activeSensorLabel)}\",");
                 sb.AppendLine($"  \"ActualTempCelsius\": {actualTemp.ToString("F2", CultureInfo.InvariantCulture)},");
                 sb.AppendLine($"  \"SetpointCelsius\": {cfg.SetpointCelsius.ToString("F2", CultureInfo.InvariantCulture)},");
@@ -1393,14 +1470,7 @@ namespace FanControl.PumpPid
                 sb.AppendLine("  ]");
                 sb.AppendLine("}");
 
-                byte[] bytes = Encoding.UTF8.GetBytes(sb.ToString());
-                using (var fs = new FileStream(_statusFilePath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite))
-                {
-                    fs.Seek(0, SeekOrigin.Begin);
-                    fs.Write(bytes, 0, bytes.Length);
-                    fs.SetLength(bytes.Length);
-                    fs.Flush();
-                }
+                PumpPidConfigManager.WriteFileAtomically(_statusFilePath, sb.ToString());
             }
             catch
             {
@@ -1424,6 +1494,8 @@ namespace FanControl.PumpPid
             _eventLogger?.LogEvent(PidEventCategory.SettlingTime, "Plugin unloaded (Close).");
             _configManager?.Dispose();
             _configManager = null;
+            _cachedFanControlStaticFields = null;
+            _cachedAssemblyCount = -1;
             _discoveredSensors.Clear();
             _sensorRegistry.Clear();
             _container = null;
