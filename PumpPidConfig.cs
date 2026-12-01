@@ -20,6 +20,7 @@ namespace FanControl.PumpPid
         public float MaxOutputPercent { get; set; }
         public bool IsAutoMode { get; set; }
         public float ManualOutputPercent { get; set; }
+        public float SafeOutputPercent { get; set; }
         public bool EnableFileLogging { get; set; }
         public float SettlingBandCelsius { get; set; }
 
@@ -36,6 +37,7 @@ namespace FanControl.PumpPid
             MaxOutputPercent = 75f;
             IsAutoMode = true;
             ManualOutputPercent = 25f;
+            SafeOutputPercent = 50f;
             EnableFileLogging = true;
             SettlingBandCelsius = 0.5f;
         }
@@ -104,6 +106,7 @@ namespace FanControl.PumpPid
                     _watcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName;
                     _watcher.Changed += OnConfigFileChanged;
                     _watcher.Created += OnConfigFileChanged;
+                    _watcher.Renamed += OnConfigFileChanged;
                     _watcher.EnableRaisingEvents = true;
                 }
             }
@@ -148,7 +151,9 @@ namespace FanControl.PumpPid
                     return;
 
                 _lastKnownFileWriteUtc = File.GetLastWriteTimeUtc(_configPath);
-                string json = File.ReadAllText(_configPath, Encoding.UTF8);
+                string json = ReadTextShared(_configPath);
+                if (string.IsNullOrEmpty(json))
+                    return;
 
                 PumpPidConfig prev;
                 PumpPidConfig loaded;
@@ -223,6 +228,8 @@ namespace FanControl.PumpPid
                 changes.Add(string.Format(CultureInfo.InvariantCulture, "Mode: {0} -> {1}", prev.IsAutoMode ? "AUTO" : "MANUAL", next.IsAutoMode ? "AUTO" : "MANUAL"));
             if (Math.Abs(prev.ManualOutputPercent - next.ManualOutputPercent) > 0.01f)
                 changes.Add(string.Format(CultureInfo.InvariantCulture, "ManualOutput: {0:F1}% -> {1:F1}%", prev.ManualOutputPercent, next.ManualOutputPercent));
+            if (Math.Abs(prev.SafeOutputPercent - next.SafeOutputPercent) > 0.01f)
+                changes.Add(string.Format(CultureInfo.InvariantCulture, "SafeOutput: {0:F1}% -> {1:F1}%", prev.SafeOutputPercent, next.SafeOutputPercent));
             if (prev.EnableFileLogging != next.EnableFileLogging)
                 changes.Add(string.Format(CultureInfo.InvariantCulture, "EnableFileLogging: {0} -> {1}", prev.EnableFileLogging ? "true" : "false", next.EnableFileLogging ? "true" : "false"));
             if (!string.Equals(prev.UiLanguage ?? "ru", next.UiLanguage ?? "ru", StringComparison.OrdinalIgnoreCase))
@@ -234,7 +241,7 @@ namespace FanControl.PumpPid
         {
             return string.Format(
                 CultureInfo.InvariantCulture,
-                "Sensor='{0}', Setpoint={1:F1}°C, Range=[{2:F0}..{3:F0}%], Kp={4:F2}, Ki={5:F2}, Kd={6:F2}, Tau={7:F1}s, Band=±{8:F2}°C, Mode={9}, Manual={10:F1}%, FileLog={11}",
+                "Sensor='{0}', Setpoint={1:F1}°C, Range=[{2:F0}..{3:F0}%], Kp={4:F2}, Ki={5:F2}, Kd={6:F2}, Tau={7:F1}s, Band=±{8:F2}°C, Mode={9}, Manual={10:F1}%, Safe={11:F0}%, FileLog={12}",
                 cfg.SourceSensorId,
                 cfg.SetpointCelsius,
                 cfg.MinOutputPercent,
@@ -246,6 +253,7 @@ namespace FanControl.PumpPid
                 cfg.SettlingBandCelsius,
                 cfg.IsAutoMode ? "AUTO" : "MANUAL",
                 cfg.ManualOutputPercent,
+                cfg.SafeOutputPercent,
                 cfg.EnableFileLogging ? "true" : "false");
         }
 
@@ -264,31 +272,112 @@ namespace FanControl.PumpPid
             sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "  \"MaxOutputPercent\": {0:F0},", cfg.MaxOutputPercent));
             sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "  \"IsAutoMode\": {0},", cfg.IsAutoMode ? "true" : "false"));
             sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "  \"ManualOutputPercent\": {0:F1},", cfg.ManualOutputPercent));
+            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "  \"SafeOutputPercent\": {0:F0},", cfg.SafeOutputPercent));
             sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "  \"EnableFileLogging\": {0},", cfg.EnableFileLogging ? "true" : "false"));
             sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "  \"SettlingBandCelsius\": {0:F2}", cfg.SettlingBandCelsius));
             sb.AppendLine("}");
             return sb.ToString();
         }
 
+        public static string ReadTextShared(string filePath)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (StreamReader sr = new StreamReader(fs, Encoding.UTF8, true))
+                    {
+                        string content = sr.ReadToEnd();
+                        if (!string.IsNullOrEmpty(content) && content.TrimEnd().EndsWith("}", StringComparison.Ordinal))
+                        {
+                            return content;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+                System.Threading.Thread.Sleep(15);
+            }
+            return string.Empty;
+        }
+
         /// <summary>
-        /// Сохраняет конфигурацию и записывает дифф изменений через единый PumpPidEventLogger
-        /// (с ротацией > 512 КБ, межпроцессным мьютексом и защитой от дублирования с плагином).
+        /// Атомарная запись конфигурации через временный файл в той же директории и File.Replace,
+        /// исключающая чтение полузаписанного JSON другим процессом.
+        /// </summary>
+        public static void WriteFileAtomically(string targetPath, string content)
+        {
+            string dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            string tempPath = targetPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (FileStream fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (StreamWriter sw = new StreamWriter(fs, new UTF8Encoding(false)))
+                {
+                    sw.Write(content);
+                    sw.Flush();
+                    fs.Flush(true);
+                }
+
+                if (File.Exists(targetPath))
+                {
+                    try
+                    {
+                        File.Replace(tempPath, targetPath, null, true);
+                    }
+                    catch
+                    {
+                        File.Copy(tempPath, targetPath, true);
+                        File.Delete(tempPath);
+                    }
+                }
+                else
+                {
+                    File.Move(tempPath, targetPath);
+                }
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        File.Delete(tempPath);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        /// <summary>
+        /// Атомарно сохраняет конфигурацию (temp + File.Replace) и записывает дифф изменений
+        /// через единый PumpPidEventLogger (с ротацией > 512 КБ, межпроцессным мьютексом и защитой от дублирования).
         /// </summary>
         public static void SaveAndLogChanges(string configPath, PumpPidConfig next, PumpPidEventLogger eventLogger)
         {
             bool hadExistingFile = File.Exists(configPath);
-            string oldJson = hadExistingFile ? File.ReadAllText(configPath, Encoding.UTF8) : string.Empty;
-            PumpPidConfig prev = hadExistingFile ? ParseJson(oldJson, new PumpPidConfig()) : new PumpPidConfig();
+            string oldJson = hadExistingFile ? ReadTextShared(configPath) : string.Empty;
+            bool hasValidPrev = hadExistingFile && !string.IsNullOrEmpty(oldJson);
+            PumpPidConfig prev = hasValidPrev ? ParseJson(oldJson, new PumpPidConfig()) : new PumpPidConfig();
 
-            File.WriteAllText(configPath, SerializeJson(next), Encoding.UTF8);
+            WriteFileAtomically(configPath, SerializeJson(next));
 
             if (eventLogger == null)
                 return;
 
-            List<string> diffs = hadExistingFile ? BuildConfigDiff(prev, next) : new List<string>();
-            if (!hadExistingFile || diffs.Count > 0)
+            List<string> diffs = hasValidPrev ? BuildConfigDiff(prev, next) : new List<string>();
+            if (!hasValidPrev || diffs.Count > 0)
             {
-                bool shouldLog = next.EnableFileLogging || (hadExistingFile && prev.EnableFileLogging);
+                bool shouldLog = next.EnableFileLogging || (hasValidPrev && prev.EnableFileLogging);
                 eventLogger.EnableFileLogging = shouldLog;
                 if (shouldLog)
                 {
@@ -306,7 +395,7 @@ namespace FanControl.PumpPid
         {
             try
             {
-                File.WriteAllText(_configPath, SerializeJson(cfg), Encoding.UTF8);
+                WriteFileAtomically(_configPath, SerializeJson(cfg));
                 _lastKnownFileWriteUtc = File.GetLastWriteTimeUtc(_configPath);
             }
             catch (Exception ex)
@@ -336,6 +425,7 @@ namespace FanControl.PumpPid
                 MaxOutputPercent = ReadFloat(json, "MaxOutputPercent", fallback.MaxOutputPercent),
                 IsAutoMode = ReadBool(json, "IsAutoMode", fallback.IsAutoMode),
                 ManualOutputPercent = ReadFloat(json, "ManualOutputPercent", fallback.ManualOutputPercent),
+                SafeOutputPercent = ReadFloat(json, "SafeOutputPercent", fallback.SafeOutputPercent),
                 EnableFileLogging = ReadBool(json, "EnableFileLogging", fallback.EnableFileLogging),
                 SettlingBandCelsius = ReadFloat(json, "SettlingBandCelsius", fallback.SettlingBandCelsius)
             };
@@ -378,6 +468,7 @@ namespace FanControl.PumpPid
                     _watcher.EnableRaisingEvents = false;
                     _watcher.Changed -= OnConfigFileChanged;
                     _watcher.Created -= OnConfigFileChanged;
+                    _watcher.Renamed -= OnConfigFileChanged;
                     _watcher.Dispose();
                     _watcher = null;
                 }

@@ -6,6 +6,7 @@ using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
@@ -449,6 +450,7 @@ namespace FanControl.PumpPid.Configurator
         private Label _lblSetpointTitle;
         private Label _lblMinOutTitle;
         private Label _lblMaxOutTitle;
+        private Label _lblSafeOutTitle;
 
         private Label _lblSec3Title;
         private Label _lblKpTitle;
@@ -476,6 +478,7 @@ namespace FanControl.PumpPid.Configurator
 
         private NumericUpDown _numMinOut;
         private NumericUpDown _numMaxOut;
+        private NumericUpDown _numSafeOut;
 
         private NumericUpDown _numKp;
         private NumericUpDown _numKi;
@@ -509,6 +512,8 @@ namespace FanControl.PumpPid.Configurator
         private Label _lblSaveStatus;
         private Timer _pollTimer;
         private bool _suppressEvents;
+        private bool _hasLoadedConfig;
+        private bool _forceNextComboRefresh;
         private int _lastSensorCount = -1;
 
         public MainForm(string pluginsDir)
@@ -563,7 +568,22 @@ namespace FanControl.PumpPid.Configurator
             _btnRefreshSensors.FlatStyle = FlatStyle.Flat;
             _btnRefreshSensors.BackColor = Color.FromArgb(51, 65, 85);
             _btnRefreshSensors.ForeColor = Color.White;
-            _btnRefreshSensors.Click += delegate { _lastSensorCount = -1; PollLiveStatus(); };
+            _btnRefreshSensors.Click += delegate
+            {
+                try
+                {
+                    if (File.Exists(_configPath))
+                    {
+                        File.SetLastWriteTimeUtc(_configPath, DateTime.UtcNow);
+                    }
+                }
+                catch
+                {
+                }
+                _lastSensorCount = -1;
+                _forceNextComboRefresh = true;
+                PollLiveStatus();
+            };
             pnlSensor.Controls.Add(_btnRefreshSensors);
             _btnRefreshSensors.BringToFront();
 
@@ -591,9 +611,9 @@ namespace FanControl.PumpPid.Configurator
             Controls.Add(pnlSensor);
             yLeft += 138;
 
-            // 2. УСТАВКА ТЕМПЕРАТУРЫ (°C) И ДИАПАЗОН ОБОРОТОВ ПОМПЫ (MIN % .. MAX %)
-            Panel pnlRange = CreateCardPanel(14, yLeft, leftW, 146);
-            _lblSec2Title = CreateLabel("2. УСТАВКА (°C) И ДИАПАЗОН ПОМПЫ (MIN % — MAX %)", 12, 10, 470, 18,
+            // 2. УСТАВКА ТЕМПЕРАТУРЫ (°C) И ДИАПАЗОН ОБОРОТОВ ПОМПЫ (MIN % .. MAX % / SAFE %)
+            Panel pnlRange = CreateCardPanel(14, yLeft, leftW, 152);
+            _lblSec2Title = CreateLabel("2. УСТАВКА (°C) И ДИАПАЗОН ПОМПЫ (MIN % — MAX % / SAFE %)", 12, 10, 476, 18,
                 new Font("Segoe UI", 9f, FontStyle.Bold), Color.FromArgb(56, 189, 248));
             pnlRange.Controls.Add(_lblSec2Title);
 
@@ -626,10 +646,10 @@ namespace FanControl.PumpPid.Configurator
             };
             pnlRange.Controls.Add(_trkSetpoint);
 
-            _lblMinOutTitle = CreateLabel("Мин. обороты (Min %):", 12, 92, 155, 20, Font, Color.FromArgb(251, 191, 36));
+            _lblMinOutTitle = CreateLabel("Мин. обороты (Min %):", 12, 81, 155, 20, Font, Color.FromArgb(251, 191, 36));
             pnlRange.Controls.Add(_lblMinOutTitle);
 
-            _numMinOut = CreateNumeric(168, 89, 72, 0m, 100m, 1m, 0);
+            _numMinOut = CreateNumeric(168, 78, 72, 0m, 100m, 1m, 0);
             _numMinOut.ValueChanged += delegate
             {
                 if (_suppressEvents) return;
@@ -638,10 +658,10 @@ namespace FanControl.PumpPid.Configurator
             };
             pnlRange.Controls.Add(_numMinOut);
 
-            _lblMaxOutTitle = CreateLabel("Макс. обороты (Max %):", 252, 92, 160, 20, Font, Color.FromArgb(52, 211, 153));
+            _lblMaxOutTitle = CreateLabel("Макс. обороты (Max %):", 252, 81, 160, 20, Font, Color.FromArgb(52, 211, 153));
             pnlRange.Controls.Add(_lblMaxOutTitle);
 
-            _numMaxOut = CreateNumeric(414, 89, 72, 0m, 100m, 1m, 0);
+            _numMaxOut = CreateNumeric(414, 78, 72, 0m, 100m, 1m, 0);
             _numMaxOut.ValueChanged += delegate
             {
                 if (_suppressEvents) return;
@@ -650,8 +670,16 @@ namespace FanControl.PumpPid.Configurator
             };
             pnlRange.Controls.Add(_numMaxOut);
 
+            _lblSafeOutTitle = CreateLabel("Безопасный выход при потере датчика (Safe %):", 12, 117, 395, 20, Font, Color.FromArgb(248, 113, 113));
+            pnlRange.Controls.Add(_lblSafeOutTitle);
+
+            _numSafeOut = CreateNumeric(414, 114, 72, 0m, 100m, 1m, 1);
+            _numSafeOut.Value = 50m;
+            _numSafeOut.ValueChanged += delegate { if (!_suppressEvents) SaveConfigFromUi(); };
+            pnlRange.Controls.Add(_numSafeOut);
+
             Controls.Add(pnlRange);
-            yLeft += 156;
+            yLeft += 162;
 
             // 3. КОЭФФИЦИЕНТЫ PID И РЕЖИМ АВТО / РУЧНОЙ
             Panel pnlPid = CreateCardPanel(14, yLeft, leftW, 192);
@@ -743,7 +771,7 @@ namespace FanControl.PumpPid.Configurator
 
             _txtLog = new TextBox();
             _txtLog.Location = new Point(14, yLeft);
-            _txtLog.Size = new Size(leftW, 142);
+            _txtLog.Size = new Size(leftW, 136);
             _txtLog.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left;
             _txtLog.Multiline = true;
             _txtLog.ReadOnly = true;
@@ -937,10 +965,11 @@ namespace FanControl.PumpPid.Configurator
                 _btnRefreshSensors.Text = "Refresh List";
                 _lblSensorFilter.Text = "Sensor ID / Filter:";
 
-                _lblSec2Title.Text = "2. SETPOINT (°C) & PUMP SPEED RANGE (MIN % — MAX %)";
+                _lblSec2Title.Text = "2. SETPOINT (°C) & PUMP RANGE (MIN % — MAX % / SAFE %)";
                 _lblSetpointTitle.Text = "Target Setpoint (°C):";
                 _lblMinOutTitle.Text = "Min Pump Speed (%):";
                 _lblMaxOutTitle.Text = "Max Pump Speed (%):";
+                _lblSafeOutTitle.Text = "Safe Output on Sensor Loss (Safe %):";
 
                 _lblSec3Title.Text = "3. PID GAINS & MODE (BUMPLESS TRANSFER)";
                 _lblKpTitle.Text = "Kp (Prop.):";
@@ -965,10 +994,11 @@ namespace FanControl.PumpPid.Configurator
                 _btnRefreshSensors.Text = "Обновить список";
                 _lblSensorFilter.Text = "Фильтр / ID датчика:";
 
-                _lblSec2Title.Text = "2. УСТАВКА (°C) И ДИАПАЗОН ПОМПЫ (MIN % — MAX %)";
+                _lblSec2Title.Text = "2. УСТАВКА (°C) И ДИАПАЗОН ПОМПЫ (MIN % — MAX % / SAFE %)";
                 _lblSetpointTitle.Text = "Целевая уставка (°C):";
                 _lblMinOutTitle.Text = "Мин. обороты (Min %):";
                 _lblMaxOutTitle.Text = "Макс. обороты (Max %):";
+                _lblSafeOutTitle.Text = "Безопасный выход при потере датчика (Safe %):";
 
                 _lblSec3Title.Text = "3. КОЭФФИЦИЕНТЫ PID И РЕЖИМ (БЕЗУДАРНЫЙ ПЕРЕХОД)";
                 _lblKpTitle.Text = "Kp (Проп.):";
@@ -1077,9 +1107,21 @@ namespace FanControl.PumpPid.Configurator
             {
                 _suppressEvents = true;
 
-                PumpPidConfig cfg = File.Exists(_configPath)
-                    ? PumpPidConfigManager.ParseJson(File.ReadAllText(_configPath, Encoding.UTF8), new PumpPidConfig())
-                    : new PumpPidConfig();
+                PumpPidConfig cfg;
+                if (File.Exists(_configPath))
+                {
+                    string rawJson = ReadSharedTextFile(_configPath);
+                    if (string.IsNullOrEmpty(rawJson))
+                    {
+                        // Не сбрасываем UI в значения по умолчанию при временном сбое чтения файла!
+                        return;
+                    }
+                    cfg = PumpPidConfigManager.ParseJson(rawJson, new PumpPidConfig());
+                }
+                else
+                {
+                    cfg = new PumpPidConfig();
+                }
 
                 _isEnglish = string.Equals(cfg.UiLanguage ?? "ru", "en", StringComparison.OrdinalIgnoreCase);
                 _txtCustomSensor.Text = string.IsNullOrEmpty(cfg.SourceSensorId) ? "Core Average" : cfg.SourceSensorId;
@@ -1090,6 +1132,7 @@ namespace FanControl.PumpPid.Configurator
 
                 _numMinOut.Value = ClampDec((decimal)cfg.MinOutputPercent, 0m, 100m);
                 _numMaxOut.Value = ClampDec((decimal)cfg.MaxOutputPercent, 0m, 100m);
+                _numSafeOut.Value = ClampDec((decimal)cfg.SafeOutputPercent, 0m, 100m);
 
                 _numKp.Value = ClampDec((decimal)cfg.Kp, 0.05m, 50m);
                 _numKi.Value = ClampDec((decimal)cfg.Ki, 0m, 20m);
@@ -1106,6 +1149,8 @@ namespace FanControl.PumpPid.Configurator
                 {
                     _eventLogger.EnableFileLogging = cfg.EnableFileLogging;
                 }
+
+                _hasLoadedConfig = true;
             }
             catch
             {
@@ -1120,6 +1165,18 @@ namespace FanControl.PumpPid.Configurator
         {
             try
             {
+                if (!_hasLoadedConfig && File.Exists(_configPath))
+                {
+                    LoadConfigIntoUi();
+                    if (!_hasLoadedConfig)
+                    {
+                        _lblSaveStatus.Text = _isEnglish
+                            ? "Skipped save: existing PumpPidConfig.json is temporarily busy."
+                            : "Сохранение отложено: файл PumpPidConfig.json временно занят.";
+                        return;
+                    }
+                }
+
                 PumpPidConfig nextCfg = new PumpPidConfig
                 {
                     UiLanguage = _isEnglish ? "en" : "ru",
@@ -1133,6 +1190,7 @@ namespace FanControl.PumpPid.Configurator
                     MaxOutputPercent = (float)_numMaxOut.Value,
                     IsAutoMode = _rbAuto.Checked,
                     ManualOutputPercent = (float)_numManualOut.Value,
+                    SafeOutputPercent = (float)_numSafeOut.Value,
                     EnableFileLogging = _chkFileLogging.Checked,
                     SettlingBandCelsius = (float)_numSettlingBand.Value
                 };
@@ -1150,6 +1208,7 @@ namespace FanControl.PumpPid.Configurator
 
         private void SetPluginsDirectory(string pluginsDir)
         {
+            _hasLoadedConfig = false;
             _pluginsDir = pluginsDir;
             _configPath = Path.Combine(pluginsDir, "PumpPidConfig.json");
             _statusPath = Path.Combine(pluginsDir, "PumpPidLiveStatus.json");
@@ -1157,12 +1216,183 @@ namespace FanControl.PumpPid.Configurator
             _eventLogger = new PumpPidEventLogger(null, _logPath, true);
         }
 
+        private static string ReadSharedTextFile(string filePath)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (var sr = new StreamReader(fs, Encoding.UTF8, true))
+                    {
+                        string content = sr.ReadToEnd();
+                        if (!string.IsNullOrEmpty(content) && content.TrimEnd().EndsWith("}", StringComparison.Ordinal))
+                        {
+                            return content;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+                System.Threading.Thread.Sleep(15);
+            }
+            return string.Empty;
+        }
+
+        private static string UnescapeJson(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            return s.Replace("\\\"", "\"").Replace("\\\\", "\\");
+        }
+
+        private void RefreshComboBoxTemperaturesFromJson(string json, bool forceImmediate)
+        {
+            if (string.IsNullOrEmpty(json) || _cmbSensors == null) return;
+            var matches = Regex.Matches(json, "\\{\\s*\"Id\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"\\s*,\\s*\"Name\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"\\s*,\\s*\"Value\"\\s*:\\s*([-+]?[0-9]*\\.?[0-9]+)(?:\\s*,\\s*\"Custom\"\\s*:\\s*(true|false))?\\s*\\}");
+            if (matches.Count == 0) return;
+
+            if (matches.Count != _lastSensorCount || _cmbSensors.Items.Count != matches.Count)
+            {
+                if (_cmbSensors.DroppedDown) return;
+
+                _lastSensorCount = matches.Count;
+                _lastComboRefreshUtc = DateTime.UtcNow;
+                _suppressEvents = true;
+                string currentCustom = (_txtCustomSensor.Text ?? "").Trim();
+                SensorChoiceItem prevSelected = _cmbSensors.SelectedItem as SensorChoiceItem;
+                string prevSelectedId = (prevSelected != null) ? prevSelected.Id : string.Empty;
+                _cmbSensors.Items.Clear();
+
+                int exactCustomIdx = -1;
+                int prevSelectedIdx = -1;
+                int partialCustomIdx = -1;
+
+                for (int idx = 0; idx < matches.Count; idx++)
+                {
+                    Match m = matches[idx];
+                    float val = 0f;
+                    float.TryParse(m.Groups[3].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out val);
+                    bool isCust = m.Groups.Count > 4 && string.Equals(m.Groups[4].Value, "true", StringComparison.OrdinalIgnoreCase);
+                    var item = new SensorChoiceItem
+                    {
+                        Id = UnescapeJson(m.Groups[1].Value),
+                        Name = UnescapeJson(m.Groups[2].Value),
+                        Value = val,
+                        IsCustom = isCust
+                    };
+                    _cmbSensors.Items.Add(item);
+
+                    if (!string.IsNullOrEmpty(currentCustom))
+                    {
+                        if (exactCustomIdx < 0 &&
+                            (string.Equals(item.Id, currentCustom, StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(item.Name, currentCustom, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            exactCustomIdx = idx;
+                        }
+                        else if (partialCustomIdx < 0 &&
+                            (item.Name.IndexOf(currentCustom, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             item.Id.IndexOf(currentCustom, StringComparison.OrdinalIgnoreCase) >= 0))
+                        {
+                            partialCustomIdx = idx;
+                        }
+                    }
+
+                    if (prevSelectedIdx < 0 && !string.IsNullOrEmpty(prevSelectedId) &&
+                        string.Equals(item.Id, prevSelectedId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        prevSelectedIdx = idx;
+                    }
+                }
+
+                int selectedIdx = (exactCustomIdx >= 0)
+                    ? exactCustomIdx
+                    : (prevSelectedIdx >= 0 ? prevSelectedIdx : partialCustomIdx);
+
+                if (selectedIdx >= 0) _cmbSensors.SelectedIndex = selectedIdx;
+                _suppressEvents = false;
+                return;
+            }
+
+            if (_cmbSensors.DroppedDown)
+            {
+                return;
+            }
+
+            if (!forceImmediate && (DateTime.UtcNow - _lastComboRefreshUtc).TotalSeconds < 1.0)
+            {
+                return;
+            }
+
+            _lastComboRefreshUtc = DateTime.UtcNow;
+            _suppressEvents = true;
+            try
+            {
+                for (int idx = 0; idx < matches.Count; idx++)
+                {
+                    string id = UnescapeJson(matches[idx].Groups[1].Value);
+                    float val = 0f;
+                    if (!float.TryParse(matches[idx].Groups[3].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out val))
+                        continue;
+
+                    int targetIndex = -1;
+                    SensorChoiceItem targetItem = null;
+                    if (idx < _cmbSensors.Items.Count)
+                    {
+                        var candidate = _cmbSensors.Items[idx] as SensorChoiceItem;
+                        if (candidate != null && string.Equals(candidate.Id, id, StringComparison.OrdinalIgnoreCase))
+                        {
+                            targetItem = candidate;
+                            targetIndex = idx;
+                        }
+                    }
+                    if (targetItem == null)
+                    {
+                        for (int k = 0; k < _cmbSensors.Items.Count; k++)
+                        {
+                            var candidate = _cmbSensors.Items[k] as SensorChoiceItem;
+                            if (candidate != null && string.Equals(candidate.Id, id, StringComparison.OrdinalIgnoreCase))
+                            {
+                                targetItem = candidate;
+                                targetIndex = k;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (targetItem != null && targetIndex >= 0 && Math.Abs(targetItem.Value - val) >= 0.05f)
+                    {
+                        targetItem.Value = val;
+                        _cmbSensors.Items[targetIndex] = targetItem;
+                    }
+                }
+            }
+            finally
+            {
+                _suppressEvents = false;
+            }
+        }
+
         private void PollLiveStatus()
         {
             try
             {
-                // Если пользователь запустил FanControl уже после открытия конфигуратора — автоматически подхватываем путь к его папке Plugins
-                if (!File.Exists(_statusPath))
+                // Если файл статуса отсутствует или не обновлялся более 2.5 секунд — проверяем путь к запущенному процессу FanControl.exe
+                bool statusMissingOrStale = !File.Exists(_statusPath);
+                if (!statusMissingOrStale)
+                {
+                    try
+                    {
+                        statusMissingOrStale = (DateTime.UtcNow - File.GetLastWriteTimeUtc(_statusPath)).TotalSeconds > 2.5;
+                    }
+                    catch
+                    {
+                        statusMissingOrStale = true;
+                    }
+                }
+
+                if (statusMissingOrStale)
                 {
                     string detected = TryGetRunningFanControlPluginsDir();
                     if (!string.IsNullOrEmpty(detected) &&
@@ -1175,143 +1405,83 @@ namespace FanControl.PumpPid.Configurator
                     }
                 }
 
+                if (!_hasLoadedConfig && File.Exists(_configPath))
+                {
+                    LoadConfigIntoUi();
+                }
+
                 if (File.Exists(_statusPath))
                 {
-                    string json = File.ReadAllText(_statusPath, Encoding.UTF8);
-                    float actualTemp = ReadJsonFloat(json, "ActualTempCelsius", 0f);
-                    float setpointTemp = ReadJsonFloat(json, "SetpointCelsius", (float)_numSetpoint.Value);
-                    float outPct = ReadJsonFloat(json, "OutputPercent", 0f);
-                    float minLim = ReadJsonFloat(json, "MinOutputPercent", (float)_numMinOut.Value);
-                    float maxLim = ReadJsonFloat(json, "MaxOutputPercent", (float)_numMaxOut.Value);
-                    float p = ReadJsonFloat(json, "PTerm", 0f);
-                    float i = ReadJsonFloat(json, "ITerm", 0f);
-                    float d = ReadJsonFloat(json, "DTerm", 0f);
-                    string activeSensor = ReadJsonString(json, "ActiveSensor", "");
-                    string updatedAt = ReadJsonString(json, "UpdatedAt", "");
-                    long updatedAtUnixMs = ReadJsonLong(json, "UpdatedAtUnixMs", 0L);
-
-                    _lastOutPct = outPct;
-                    _lastActiveSensor = activeSensor;
-                    _lastUpdatedAt = updatedAt;
-
-                    _lblLiveTemp.Text = string.Format(CultureInfo.InvariantCulture, "{0:F1} °C", actualTemp);
-                    UpdateLiveTelemetryLabels();
-                    _lblLivePidTerms.Text = string.Format(CultureInfo.InvariantCulture,
-                        "PID: P = {0:+0.0;-0.0;0.0}% | I = {1:F1}% | D = {2:+0.0;-0.0;0.0}%", p, i, d);
-
-                    int w = Math.Max(4, Math.Min(226, (int)Math.Round(outPct / 100f * 226f)));
-                    _barOutputFill.Width = w;
-
-                    bool isNewSample = false;
-                    double sampleTimeSec = _sampleCounterSec;
-
-                    if (updatedAtUnixMs > 0L)
+                    string json = ReadSharedTextFile(_statusPath);
+                    if (!string.IsNullOrEmpty(json))
                     {
-                        if (updatedAtUnixMs != _lastSampleUnixMs)
+                        float actualTemp = ReadJsonFloat(json, "ActualTempCelsius", 0f);
+                        float setpointTemp = ReadJsonFloat(json, "SetpointCelsius", (float)_numSetpoint.Value);
+                        float outPct = ReadJsonFloat(json, "OutputPercent", 0f);
+                        float minLim = ReadJsonFloat(json, "MinOutputPercent", (float)_numMinOut.Value);
+                        float maxLim = ReadJsonFloat(json, "MaxOutputPercent", (float)_numMaxOut.Value);
+                        float p = ReadJsonFloat(json, "PTerm", 0f);
+                        float i = ReadJsonFloat(json, "ITerm", 0f);
+                        float d = ReadJsonFloat(json, "DTerm", 0f);
+                        string activeSensor = ReadJsonString(json, "ActiveSensor", "");
+                        string updatedAt = ReadJsonString(json, "UpdatedAt", "");
+                        long updatedAtUnixMs = ReadJsonLong(json, "UpdatedAtUnixMs", 0L);
+
+                        _lastOutPct = outPct;
+                        _lastActiveSensor = activeSensor;
+                        _lastUpdatedAt = updatedAt;
+
+                        _lblLiveTemp.Text = string.Format(CultureInfo.InvariantCulture, "{0:F1} °C", actualTemp);
+                        UpdateLiveTelemetryLabels();
+                        _lblLivePidTerms.Text = string.Format(CultureInfo.InvariantCulture,
+                            "PID: P = {0:+0.0;-0.0;0.0}% | I = {1:F1}% | D = {2:+0.0;-0.0;0.0}%", p, i, d);
+
+                        int w = Math.Max(4, Math.Min(226, (int)Math.Round(outPct / 100f * 226f)));
+                        _barOutputFill.Width = w;
+
+                        bool isNewSample = false;
+                        double sampleTimeSec = _sampleCounterSec;
+
+                        if (updatedAtUnixMs > 0L)
                         {
-                            if (_firstSampleUnixMs <= 0L || updatedAtUnixMs < _firstSampleUnixMs)
+                            if (updatedAtUnixMs != _lastSampleUnixMs)
                             {
-                                _firstSampleUnixMs = updatedAtUnixMs;
+                                if (_firstSampleUnixMs <= 0L || updatedAtUnixMs < _firstSampleUnixMs)
+                                {
+                                    _firstSampleUnixMs = updatedAtUnixMs;
+                                }
+                                _lastSampleUnixMs = updatedAtUnixMs;
+                                _lastStatusTimestamp = updatedAt;
+                                sampleTimeSec = (updatedAtUnixMs - _firstSampleUnixMs) / 1000.0;
+                                _sampleCounterSec = sampleTimeSec;
+                                isNewSample = true;
                             }
-                            _lastSampleUnixMs = updatedAtUnixMs;
+                        }
+                        else if (!string.IsNullOrEmpty(updatedAt) && updatedAt != _lastStatusTimestamp)
+                        {
                             _lastStatusTimestamp = updatedAt;
-                            sampleTimeSec = (updatedAtUnixMs - _firstSampleUnixMs) / 1000.0;
-                            _sampleCounterSec = sampleTimeSec;
+                            _sampleCounterSec += 0.65;
+                            sampleTimeSec = _sampleCounterSec;
                             isNewSample = true;
                         }
-                    }
-                    else if (!string.IsNullOrEmpty(updatedAt) && updatedAt != _lastStatusTimestamp)
-                    {
-                        _lastStatusTimestamp = updatedAt;
-                        _sampleCounterSec += 0.65;
-                        sampleTimeSec = _sampleCounterSec;
-                        isNewSample = true;
-                    }
 
-                    if (!_chartPaused && isNewSample)
-                    {
-                        _oscilloscope.AddSample(new TelemetryPoint
+                        if (!_chartPaused && isNewSample)
                         {
-                            TimeSec = sampleTimeSec,
-                            ActualTemp = actualTemp,
-                            SetpointTemp = setpointTemp,
-                            OutputPercent = outPct,
-                            IntegralPercent = i,
-                            MinLimit = minLim,
-                            MaxLimit = maxLim
-                        });
-                    }
-
-                    // Парсим список найденных датчиков (системных и пользовательских)
-                    var matches = Regex.Matches(json, "\\{\\s*\"Id\"\\s*:\\s*\"([^\"]*)\"\\s*,\\s*\"Name\"\\s*:\\s*\"([^\"]*)\"\\s*,\\s*\"Value\"\\s*:\\s*([-+]?[0-9]*\\.?[0-9]+)(?:\\s*,\\s*\"Custom\"\\s*:\\s*(true|false))?\\s*\\}");
-                    if (matches.Count > 0 && !_cmbSensors.DroppedDown)
-                    {
-                        if (matches.Count != _lastSensorCount)
-                        {
-                            _lastSensorCount = matches.Count;
-                            _lastComboRefreshUtc = DateTime.UtcNow;
-                            _suppressEvents = true;
-                            string currentCustom = (_txtCustomSensor.Text ?? "").Trim();
-                            _cmbSensors.Items.Clear();
-                            int selectedIdx = -1;
-
-                            for (int idx = 0; idx < matches.Count; idx++)
+                            _oscilloscope.AddSample(new TelemetryPoint
                             {
-                                Match m = matches[idx];
-                                float val = 0f;
-                                float.TryParse(m.Groups[3].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out val);
-                                bool isCust = m.Groups.Count > 4 && string.Equals(m.Groups[4].Value, "true", StringComparison.OrdinalIgnoreCase);
-                                var item = new SensorChoiceItem
-                                {
-                                    Id = m.Groups[1].Value,
-                                    Name = m.Groups[2].Value,
-                                    Value = val,
-                                    IsCustom = isCust
-                                };
-                                _cmbSensors.Items.Add(item);
-                                if (string.Equals(item.Id, currentCustom, StringComparison.OrdinalIgnoreCase) ||
-                                    string.Equals(item.Name, currentCustom, StringComparison.OrdinalIgnoreCase) ||
-                                    item.Name.IndexOf(currentCustom, StringComparison.OrdinalIgnoreCase) >= 0)
-                                {
-                                    selectedIdx = idx;
-                                }
-                            }
-
-                            if (selectedIdx >= 0) _cmbSensors.SelectedIndex = selectedIdx;
-                            _suppressEvents = false;
+                                TimeSec = sampleTimeSec,
+                                ActualTemp = actualTemp,
+                                SetpointTemp = setpointTemp,
+                                OutputPercent = outPct,
+                                IntegralPercent = i,
+                                MinLimit = minLim,
+                                MaxLimit = maxLim
+                            });
                         }
-                        else if ((DateTime.UtcNow - _lastComboRefreshUtc).TotalSeconds >= 2.0 && _cmbSensors.Items.Count == matches.Count)
-                        {
-                            // Плавное обновление живых значений градусов [XX.X °C] в выпадающем списке каждые 2 с
-                            _lastComboRefreshUtc = DateTime.UtcNow;
-                            bool anyChanged = false;
-                            for (int idx = 0; idx < matches.Count; idx++)
-                            {
-                                SensorChoiceItem existingItem = _cmbSensors.Items[idx] as SensorChoiceItem;
-                                if (existingItem != null)
-                                {
-                                    float val = 0f;
-                                    if (float.TryParse(matches[idx].Groups[3].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out val) &&
-                                        Math.Abs(existingItem.Value - val) >= 0.1f)
-                                    {
-                                        existingItem.Value = val;
-                                        anyChanged = true;
-                                    }
-                                }
-                            }
 
-                            if (anyChanged)
-                            {
-                                _suppressEvents = true;
-                                int sel = _cmbSensors.SelectedIndex;
-                                object[] copy = new object[_cmbSensors.Items.Count];
-                                _cmbSensors.Items.CopyTo(copy, 0);
-                                _cmbSensors.Items.Clear();
-                                _cmbSensors.Items.AddRange(copy);
-                                _cmbSensors.SelectedIndex = sel;
-                                _suppressEvents = false;
-                            }
-                        }
+                        // Обновляем список найденных датчиков и их живые показания [XX.X °C]
+                        RefreshComboBoxTemperaturesFromJson(json, _forceNextComboRefresh);
+                        _forceNextComboRefresh = false;
                     }
                 }
 
@@ -1553,27 +1723,26 @@ namespace FanControl.PumpPid.Configurator
                 return args[0];
             }
 
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
-
-            // 2. Если сам .exe лежит прямо внутри папки FanControlPlugins (рядом с родительским FanControl.exe или PumpPidLiveStatus.json)
-            DirectoryInfo parentDir = Directory.GetParent(baseDir);
-            if (File.Exists(Path.Combine(baseDir, "PumpPidLiveStatus.json")) ||
-                (parentDir != null && File.Exists(Path.Combine(parentDir.FullName, "FanControl.exe"))))
-            {
-                return baseDir;
-            }
-
-            // 3. Если .exe лежит в корневой папке FanControl рядом с FanControl.exe
-            if (File.Exists(Path.Combine(baseDir, "FanControl.exe")) && Directory.Exists(Path.Combine(baseDir, "Plugins")))
-            {
-                return Path.Combine(baseDir, "Plugins");
-            }
-
-            // 4. Автоматический поиск по запущенному в памяти процессу FanControl.exe (работает из любой папки без .bat!)
+            // 2. Автоматический поиск по запущенному в памяти процессу FanControl.exe (наивысший приоритет, чтобы не читать старый файл из другой папки)
             string runningPluginsDir = TryGetRunningFanControlPluginsDir();
             if (!string.IsNullOrEmpty(runningPluginsDir))
             {
                 return runningPluginsDir;
+            }
+
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+
+            // 3. Если сам .exe лежит прямо внутри папки FanControlPlugins (рядом с родительским FanControl.exe)
+            DirectoryInfo parentDir = Directory.GetParent(baseDir);
+            if (parentDir != null && File.Exists(Path.Combine(parentDir.FullName, "FanControl.exe")))
+            {
+                return baseDir;
+            }
+
+            // 4. Если .exe лежит в корневой папке FanControl рядом с FanControl.exe
+            if (File.Exists(Path.Combine(baseDir, "FanControl.exe")) && Directory.Exists(Path.Combine(baseDir, "Plugins")))
+            {
+                return Path.Combine(baseDir, "Plugins");
             }
 
             // 5. Проверка стандартных путей установки FanControl
@@ -1596,6 +1765,43 @@ namespace FanControl.PumpPid.Configurator
             return baseDir;
         }
 
+        private static bool IsRunningAsAdministrator()
+        {
+            try
+            {
+                WindowsIdentity identity = WindowsIdentity.GetCurrent();
+                if (identity != null)
+                {
+                    WindowsPrincipal principal = new WindowsPrincipal(identity);
+                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static bool NeedsElevationForDirectory(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return false;
+            try
+            {
+                string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                string pf64 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                if ((!string.IsNullOrEmpty(pf86) && dir.StartsWith(pf86, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrEmpty(pf64) && dir.StartsWith(pf64, StringComparison.OrdinalIgnoreCase)) ||
+                    dir.IndexOf("Program Files", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
         [STAThread]
         public static void Main(string[] args)
         {
@@ -1603,6 +1809,28 @@ namespace FanControl.PumpPid.Configurator
             Application.SetCompatibleTextRenderingDefault(false);
 
             string dir = ResolveFanControlPluginsFolder(args);
+
+            // Если FanControl установлен в C:Program Files (x86)FanControl, перезапускаем конфигуратор от имени Администратора,
+            // чтобы Windows UAC VirtualStore не изолировал конфигуратор от реальных файлов PumpPidLiveStatus.json и PumpPidConfig.json
+            bool alreadyTriedElevate = args != null && args.Length > 1 && string.Equals(args[1], "--no-elevate", StringComparison.OrdinalIgnoreCase);
+            if (!alreadyTriedElevate && !IsRunningAsAdministrator() && NeedsElevationForDirectory(dir))
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = Application.ExecutablePath,
+                        Arguments = "\"" + dir.TrimEnd('\\') + "\" --no-elevate",
+                        UseShellExecute = true,
+                        Verb = "runas"
+                    };
+                    Process.Start(psi);
+                    return;
+                }
+                catch
+                {
+                }
+            }
 
             // Автоматически снимаем блокировку Windows (Zone.Identifier) со скачанных из интернета файлов плагина
             UnblockDownloadedFilesInFolder(dir);

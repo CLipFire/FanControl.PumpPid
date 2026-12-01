@@ -11,7 +11,8 @@ namespace FanControl.PumpPid
         BumplessMode,
         SettlingTime,
         RangeClamp,
-        ConfigChange
+        ConfigChange,
+        SensorFault
     }
 
     /// <summary>
@@ -49,6 +50,7 @@ namespace FanControl.PumpPid
             else if (category == PidEventCategory.SettlingTime) tag = "SETTLING_TIME";
             else if (category == PidEventCategory.RangeClamp) tag = "RANGE_CLAMP";
             else if (category == PidEventCategory.ConfigChange) tag = "CONFIG_CHANGE";
+            else if (category == PidEventCategory.SensorFault) tag = "SENSOR_FAULT";
 
             try
             {

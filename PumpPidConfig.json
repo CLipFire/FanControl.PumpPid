@@ -10,6 +10,7 @@
   "MaxOutputPercent": 75,
   "IsAutoMode": true,
   "ManualOutputPercent": 25,
+  "SafeOutputPercent": 50,
   "EnableFileLogging": true,
   "SettlingBandCelsius": 0.5
 }

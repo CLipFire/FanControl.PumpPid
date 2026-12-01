@@ -8,6 +8,24 @@
 $ErrorActionPreference = "Stop"
 
 $RepoDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+
+# Automatically request Administrator privileges (UAC) if not already elevated
+# (Required because FanControl runs as Administrator and resides in C:\Program Files or C:\Program Files (x86))
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $IsAdmin) {
+    Write-Host "[!] Requesting Administrator privileges (UAC) to install into FanControl\Plugins..." -ForegroundColor Yellow
+    $ps64 = Join-Path $env:WINDIR "Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    if (-not (Test-Path $ps64)) {
+        $ps64 = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
+    }
+    if (-not (Test-Path $ps64)) {
+        $ps64 = "powershell.exe"
+    }
+    $scriptPath = if ($PSCommandPath) { $PSCommandPath } else { Join-Path $RepoDir "Install-Plugin.ps1" }
+    $proc = Start-Process -FilePath $ps64 -Verb RunAs -WorkingDirectory $RepoDir -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`"" -PassThru -Wait
+    exit $proc.ExitCode
+}
+
 $RequiredSourceFiles = @(
     "PumpPidPlugin.cs",
     "BumplessPidController.cs",
@@ -92,10 +110,18 @@ try {
     Copy-Item -Path (Join-Path $FanControlDir "FanControl.Plugins.dll") -Destination (Join-Path $TempBuildDir "FanControl.Plugins.dll") -Force
 
     # 3. Compile Plugin DLL and GUI Configurator inside %TEMP%
+    # Always prefer 64-bit dotnet.exe in C:\Program Files\dotnet so 32-bit PowerShell (x86) never fails with "No .NET SDKs were found"
+    $dotnetExe = "dotnet"
+    $progFiles64 = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $dotnet64 = Join-Path $progFiles64 "dotnet\dotnet.exe"
+    if (Test-Path $dotnet64) {
+        $dotnetExe = $dotnet64
+    }
+
     Write-Host "[3/4] Compiling FanControl.PumpPid.dll and PumpPidConfigurator.exe..." -ForegroundColor Cyan
     Push-Location $TempBuildDir
     try {
-        dotnet build "FanControl.PumpPid.csproj" -c Release "/p:FanControlDir=$FanControlDir" "/p:AutoCopyToPlugins=false"
+        & $dotnetExe build "FanControl.PumpPid.csproj" -c Release "/p:FanControlDir=$FanControlDir" "/p:AutoCopyToPlugins=false"
         if ($LASTEXITCODE -ne 0) {
             throw "dotnet build failed with exit code $LASTEXITCODE"
         }
@@ -141,13 +167,28 @@ try {
 
     Stop-Process -Name "PumpPidConfigurator" -Force -ErrorAction SilentlyContinue
 
+    $WasFanControlRunning = $null -ne (Get-Process -Name "FanControl" -ErrorAction SilentlyContinue)
+    $FanControlExePath = Join-Path $FanControlDir "FanControl.exe"
+    $TargetPluginDll = Join-Path $PluginsDir "FanControl.PumpPid.dll"
+
     try {
-        Copy-Item -Path $BuiltDll.FullName -Destination (Join-Path $PluginsDir "FanControl.PumpPid.dll") -Force
+        Copy-Item -Path $BuiltDll.FullName -Destination $TargetPluginDll -Force -ErrorAction Stop
     } catch {
         Write-Host "[!] FanControl is currently locking FanControl.PumpPid.dll. Closing FanControl temporarily to update..." -ForegroundColor Yellow
         Stop-Process -Name "FanControl" -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 800
-        Copy-Item -Path $BuiltDll.FullName -Destination (Join-Path $PluginsDir "FanControl.PumpPid.dll") -Force
+        for ($waitAttempt = 0; $waitAttempt -lt 15; $waitAttempt++) {
+            if (-not (Get-Process -Name "FanControl" -ErrorAction SilentlyContinue)) {
+                break
+            }
+            Start-Sleep -Milliseconds 300
+        }
+        Start-Sleep -Milliseconds 400
+        Copy-Item -Path $BuiltDll.FullName -Destination $TargetPluginDll -Force -ErrorAction Stop
+    }
+
+    if ($WasFanControlRunning -and (Test-Path $FanControlExePath) -and -not (Get-Process -Name "FanControl" -ErrorAction SilentlyContinue)) {
+        Write-Host "      Restarting FanControl.exe..." -ForegroundColor Cyan
+        Start-Process -FilePath $FanControlExePath -WorkingDirectory $FanControlDir
     }
 
     if (Test-Path $TempGuiExe) {
@@ -206,3 +247,4 @@ try {
         Remove-Item -LiteralPath $TempBuildDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
+

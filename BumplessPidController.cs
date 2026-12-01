@@ -22,6 +22,7 @@ namespace FanControl.PumpPid
         private float _filteredDerivative;
         private string _lastSensorId = string.Empty;
         private bool _wasAutoMode = true;
+        private bool _wasInSafeMode;
         private float _lastKp;
         private float _lastSetpoint;
         private float _lastOutput;
@@ -59,6 +60,7 @@ namespace FanControl.PumpPid
             _lastSetpoint = config.SetpointCelsius;
             _lastSensorId = config.SourceSensorId ?? string.Empty;
             _wasAutoMode = config.IsAutoMode;
+            _wasInSafeMode = false;
             _prevTemp = null;
             _filteredDerivative = 0f;
             _lastTickUtc = DateTime.UtcNow;
@@ -148,7 +150,16 @@ namespace FanControl.PumpPid
             // 2. АВТОМАТИЧЕСКИЙ РЕЖИМ (PID) — Истинный безударный переход (пропуск шага интегрирования на тике ресинхронизации)
             bool skipIntegralStep = false;
 
-            if (!_wasAutoMode)
+            if (_wasInSafeMode)
+            {
+                float holdOutput = Clamp(_lastOutput, minOut, maxOut);
+                _integralState = holdOutput - pTerm - dTerm;
+                _wasInSafeMode = false;
+                _wasAutoMode = true;
+                _lastKp = config.Kp;
+                skipIntegralStep = true;
+            }
+            else if (!_wasAutoMode)
             {
                 float holdOutput = Clamp(_lastOutput, minOut, maxOut);
                 _integralState = holdOutput - pTerm - dTerm;
@@ -199,6 +210,65 @@ namespace FanControl.PumpPid
 
             _lastOutput = clampedOutput;
             return clampedOutput;
+        }
+
+        /// <summary>
+        /// Удерживает текущий выход без скачка и синхронизирует _lastTickUtc,
+        /// чтобы последующий вход в ComputeSafeFallback начинался с плавного шага.
+        /// </summary>
+        public float HoldOutput()
+        {
+            _lastTickUtc = DateTime.UtcNow;
+            return _lastOutput;
+        }
+
+        /// <summary>
+        /// Безопасный режим при потере датчика температуры: плавно уводит обороты помпы к SafeOutputPercent
+        /// (по умолчанию 50 %, ограниченным [Min..Max]) без скачка и подготавливает безударный возврат в PID.
+        /// </summary>
+        public float ComputeSafeFallback(PumpPidConfig config, float rampRatePercentPerSec = 5.0f)
+        {
+            DateTime now = DateTime.UtcNow;
+            float dt = (float)(now - _lastTickUtc).TotalSeconds;
+            _lastTickUtc = now;
+
+            if (dt <= 0.01f || dt > 10.0f)
+            {
+                dt = 0.5f;
+            }
+            float rampDt = Math.Min(dt, 0.5f);
+
+            float minOut = Clamp(config.MinOutputPercent, 0f, 100f);
+            float maxOut = Clamp(config.MaxOutputPercent, minOut, 100f);
+
+            float target = config.IsAutoMode
+                ? Clamp(config.SafeOutputPercent, minOut, maxOut)
+                : Clamp(config.ManualOutputPercent, minOut, maxOut);
+
+            float current = Clamp(_lastOutput, minOut, maxOut);
+            float maxStep = Math.Max(0.5f, rampRatePercentPerSec) * rampDt;
+            float delta = target - current;
+
+            float nextOutput;
+            if (Math.Abs(delta) <= maxStep)
+            {
+                nextOutput = target;
+            }
+            else
+            {
+                nextOutput = current + Math.Sign(delta) * maxStep;
+            }
+
+            nextOutput = Clamp(nextOutput, minOut, maxOut);
+            CurrentP = 0f;
+            CurrentD = 0f;
+            _integralState = nextOutput;
+            _prevTemp = null;
+            _filteredDerivative = 0f;
+            _wasInSafeMode = true;
+            _lastKp = config.Kp;
+            _lastOutput = nextOutput;
+            return nextOutput;
         }
 
         private void TrackSettlingTime(
