@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/FanControl-Plugin%20(IPlugin2)-0284c7)](https://github.com/Rem0o/FanControl.Releases)
 [![OS](https://img.shields.io/badge/OS-Windows%2010%20%7C%2011%20(x64)-0078D6)](#)
-[![Runtime](https://img.shields.io/badge/.NET-Standard%202.0%20%7C%20.NET%204.8%20%2F%208.0-10b981)](#)
+[![Runtime](https://img.shields.io/badge/.NET-Standard%202.0%20%7C%20.NET%204.8%20%2F%2010.0-10b981)](#)
 [![GUI](https://img.shields.io/badge/GUI%20Configurator-RU%20%7C%20EN%20%2B%20Oscilloscope-f59e0b)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/CLipFire/FanControl.PumpPid)](https://github.com/CLipFire/FanControl.PumpPid/releases/latest)
@@ -54,10 +54,10 @@
   - **Microsoft Windows 11** (`64-bit / x64`, все версии: 21H2, 22H2, 23H2, 24H2+)
   - **Microsoft Windows Server 2019 / 2022** (`x64`)
 - **Совместимость с редакциями FanControl**:
-  - Поддерживаются обе официальные сборки **FanControl** — как на базе **.NET Framework 4.8**, так и на базе **.NET 8.0+** (библиотека плагина `FanControl.PumpPid.dll` собрана под универсальный стандарт `.NET Standard 2.0`, а графический конфигуратор `PumpPidConfigurator.exe` скомпилирован под `AnyCPU` на базе штатного системного `.NET Framework 4.x`, встроенного в Windows 10/11 из коробки).
+  - Поддерживаются обе официальные сборки **FanControl** — как на базе **.NET Framework 4.8**, так и на базе современного **.NET 10.0** (актуальные версии FanControl, включая 287.x); плагин также работает с промежуточными сборками на **.NET 8.0 / 9.0** (библиотека плагина `FanControl.PumpPid.dll` собрана под универсальный стандарт `.NET Standard 2.0`, а графический конфигуратор `PumpPidConfigurator.exe` скомпилирован под `AnyCPU` и использует штатный `.NET Framework 4.8`, встроенный в Windows 10/11 из коробки).
 - **Требования для установки**:
   - Для **Варианта А (из архива [`FanControl.PumpPid-Release.zip`](https://github.com/CLipFire/FanControl.PumpPid/releases/latest/download/FanControl.PumpPid-Release.zip))** никаких дополнительных компонентов устанавливать не нужно — всё работает сразу на стандартной Windows 10/11 с установленным FanControl.
-  - Для **Варианта Б (скрипт сборки `Install-Plugin.ps1`)** требуется установленный **[.NET SDK 6.0 / 8.0 или новее](https://dotnet.microsoft.com/download)** (для выполнения команды компиляции `dotnet build`).
+  - Для **Варианта Б (скрипт сборки `Install-Plugin.ps1`)** требуется установленный **[.NET SDK 8.0 / 10.0 или новее](https://dotnet.microsoft.com/download)** (для выполнения команды компиляции `dotnet build`).
 
 ---
 
@@ -190,10 +190,10 @@
   - **Microsoft Windows 11** (`64-bit / x64`, all releases: 21H2, 22H2, 23H2, 24H2+)
   - **Microsoft Windows Server 2019 / 2022** (`x64`)
 - **FanControl Runtime Compatibility**:
-  - Fully compatible with both official **FanControl** editions — **.NET Framework 4.8** and **.NET 8.0+** (the plugin library `FanControl.PumpPid.dll` targets universal `.NET Standard 2.0`, and `PumpPidConfigurator.exe` is compiled as `AnyCPU` against the built-in Windows `.NET Framework 4.x`).
+  - Fully compatible with both official **FanControl** editions — **.NET Framework 4.8** and modern **.NET 10.0** (current FanControl releases, including 287.x); it also works with the intermediate **.NET 8.0 / 9.0** builds (the plugin library `FanControl.PumpPid.dll` targets universal `.NET Standard 2.0`, and `PumpPidConfigurator.exe` is compiled as `AnyCPU` and uses the built-in Windows `.NET Framework 4.8`).
 - **Installation Requirements**:
   - **Option A ([`FanControl.PumpPid-Release.zip`](https://github.com/CLipFire/FanControl.PumpPid/releases/latest/download/FanControl.PumpPid-Release.zip))**: Zero extra dependencies required — works out of the box on any Windows 10/11 PC with FanControl installed.
-  - **Option B (`Install-Plugin.ps1` source installer)**: Requires **[.NET SDK 6.0 / 8.0 or newer](https://dotnet.microsoft.com/download)** to compile the plugin from source via `dotnet build`.
+  - **Option B (`Install-Plugin.ps1` source installer)**: Requires **[.NET SDK 8.0 / 10.0 or newer](https://dotnet.microsoft.com/download)** to compile the plugin from source via `dotnet build`.
 
 ---
 

@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <!-- netstandard2.0 + AnyCPU универсально работает на Windows 10 / 11 (x64, x86, ARM64) и в .NET 4.8 / .NET 8.0 версиях FanControl -->
+    <!-- netstandard2.0 + AnyCPU универсально работает на Windows 10 / 11 (x64, x86, ARM64) и в .NET 4.8 / .NET 10.0 версиях FanControl -->
     <TargetFramework>netstandard2.0</TargetFramework>
     <PlatformTarget>AnyCPU</PlatformTarget>
     <Nullable>enable</Nullable>
