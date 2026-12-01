@@ -9,6 +9,8 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using FanControl.Plugins;
 
 namespace FanControl.PumpPid
@@ -639,6 +641,20 @@ namespace FanControl.PumpPid
                     s.ReadValue().HasValue);
                 if (partial != null) return partial;
 
+                // 3. Точное совпадение по имени после последнего '/' (например "Time/Time Avg CPU max" -> "Time Avg CPU max")
+                int slashIdx = requestedKey.LastIndexOf('/');
+                if (slashIdx >= 0 && slashIdx < requestedKey.Length - 1)
+                {
+                    string tailName = requestedKey.Substring(slashIdx + 1).Trim();
+                    if (tailName.Length >= 4)
+                    {
+                        var byTail = _discoveredSensors.FirstOrDefault(s =>
+                            string.Equals(s.Name, tailName, StringComparison.OrdinalIgnoreCase) &&
+                            s.ReadValue().HasValue);
+                        if (byTail != null) return byTail;
+                    }
+                }
+
                 // Выбранный пользователем датчик не найден — НЕ подменяем его молча другим датчиком!
                 return null;
             }
@@ -683,7 +699,7 @@ namespace FanControl.PumpPid
             return false;
         }
 
-        private static void EnqueueAppInstanceFields(object appObj, Queue<KeyValuePair<object, string>> queue)
+        private static void EnqueueAppInstanceFields(object appObj, Queue<KeyValuePair<object, string>> queue, HashSet<object> visited)
         {
             Type? cur = appObj.GetType();
             while (cur != null && cur != typeof(object))
@@ -707,7 +723,12 @@ namespace FanControl.PumpPid
                     try
                     {
                         object? child = f.GetValue(appObj);
-                        if (child != null && !IsWpfUiObject(child.GetType()))
+                        if (child == null) continue;
+                        if (child is Delegate del)
+                        {
+                            EnqueueDelegateTargets(del, f.Name, queue, visited);
+                        }
+                        else if (!IsSkippableObject(child) && !visited.Contains(child))
                         {
                             queue.Enqueue(new KeyValuePair<object, string>(child, f.Name));
                         }
@@ -722,7 +743,9 @@ namespace FanControl.PumpPid
         private static bool IsSkippableObject(object obj)
         {
             if (obj == null) return true;
-            if (obj is string || obj is Delegate || obj is Type || obj is Assembly || obj is MemberInfo)
+            if (obj is string || obj is Delegate || obj is Type || obj is Assembly || obj is MemberInfo ||
+                obj is DateTime || obj is DateTimeOffset || obj is TimeSpan || obj is Guid || obj is decimal ||
+                obj is IntPtr || obj is UIntPtr || obj is CultureInfo || obj is Encoding)
                 return true;
             Type t = obj.GetType();
             if (t.IsPrimitive || t.IsEnum)
@@ -736,6 +759,198 @@ namespace FanControl.PumpPid
             return IsWpfUiObject(t);
         }
 
+        private static void EnqueueDelegateTargets(
+            Delegate? del,
+            string hint,
+            Queue<KeyValuePair<object, string>> queue,
+            HashSet<object> visited)
+        {
+            if (del == null) return;
+            try
+            {
+                Delegate[] list = del.GetInvocationList();
+                for (int i = 0; i < list.Length; i++)
+                {
+                    object? target = list[i]?.Target;
+                    if (target != null && !IsSkippableObject(target) && !visited.Contains(target))
+                    {
+                        queue.Enqueue(new KeyValuePair<object, string>(target, hint));
+                    }
+                }
+            }
+            catch
+            {
+                try
+                {
+                    object? target = del.Target;
+                    if (target != null && !IsSkippableObject(target) && !visited.Contains(target))
+                    {
+                        queue.Enqueue(new KeyValuePair<object, string>(target, hint));
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void EnqueueStaticFieldsOfType(
+            Type? type,
+            string hint,
+            Queue<KeyValuePair<object, string>> queue,
+            HashSet<object> visited)
+        {
+            if (type == null || type.IsGenericTypeDefinition)
+                return;
+
+            try
+            {
+                FieldInfo[] fields = type.GetFields(BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+                for (int i = 0; i < fields.Length; i++)
+                {
+                    FieldInfo sf = fields[i];
+                    Type ft = sf.FieldType;
+                    if (ft.IsPrimitive || ft.IsEnum || ft == typeof(string))
+                        continue;
+
+                    try
+                    {
+                        object? val = sf.GetValue(null);
+                        if (val == null) continue;
+                        if (val is Delegate del)
+                        {
+                            EnqueueDelegateTargets(del, hint, queue, visited);
+                        }
+                        else if (!IsSkippableObject(val) && !visited.Contains(val))
+                        {
+                            queue.Enqueue(new KeyValuePair<object, string>(val, hint));
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        private static void EnqueueDelegateFieldsOfObject(
+            object? obj,
+            string hint,
+            Queue<KeyValuePair<object, string>> queue,
+            HashSet<object> visited)
+        {
+            if (obj == null) return;
+            try
+            {
+                Type? cur = obj.GetType();
+                int depth = 0;
+                while (cur != null && cur != typeof(object) && depth < 6)
+                {
+                    depth++;
+                    FieldInfo[] fields = cur.GetFields(BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly);
+                    for (int i = 0; i < fields.Length; i++)
+                    {
+                        FieldInfo f = fields[i];
+                        try
+                        {
+                            object? val = f.IsStatic ? f.GetValue(null) : f.GetValue(obj);
+                            if (val is Delegate del)
+                            {
+                                EnqueueDelegateTargets(del, hint, queue, visited);
+                            }
+                        }
+                        catch { }
+                    }
+                    cur = cur.BaseType;
+                }
+            }
+            catch { }
+        }
+
+        private static bool ShouldTraverseAssembly(
+            Assembly asm,
+            Assembly? entryAsm,
+            Assembly selfAsm,
+            Dictionary<Assembly, bool> cache)
+        {
+            if (ReferenceEquals(asm, selfAsm))
+                return false;
+
+            if (cache.TryGetValue(asm, out bool cached))
+                return cached;
+
+            bool allowed = entryAsm != null && ReferenceEquals(asm, entryAsm);
+            if (!allowed)
+            {
+                string asmName = asm.GetName().Name ?? string.Empty;
+                allowed =
+                    asmName.StartsWith("FanControl", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("LibreHardwareMonitor", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("OpenHardwareMonitor", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("SimpleInjector", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("Autofac", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("DryIoc", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("CommunityToolkit", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("GalaSoft", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("Prism", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("ReactiveUI", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("System.Reactive", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("Microsoft.Extensions.Hosting", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("Microsoft.Extensions.DependencyInjection", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("Microsoft.Win32.SystemEvents", StringComparison.OrdinalIgnoreCase) ||
+                    asmName.StartsWith("System.ServiceProcess", StringComparison.OrdinalIgnoreCase);
+            }
+
+            cache[asm] = allowed;
+            return allowed;
+        }
+
+        private static bool IsRuntimeBridgeType(string typeFullName, out bool isTaskBridge)
+        {
+            isTaskBridge = false;
+            if (typeFullName.StartsWith("System.Threading.Tasks.Task", StringComparison.Ordinal) ||
+                typeFullName.IndexOf("DelayPromise", StringComparison.Ordinal) >= 0 ||
+                typeFullName.IndexOf("ContinuationTask", StringComparison.Ordinal) >= 0)
+            {
+                isTaskBridge = true;
+                return true;
+            }
+
+            return
+                typeFullName.StartsWith("System.Lazy", StringComparison.Ordinal) ||
+                typeFullName.StartsWith("System.Timers.Timer", StringComparison.Ordinal) ||
+                typeFullName.StartsWith("System.Threading.Timer", StringComparison.Ordinal) ||
+                typeFullName.StartsWith("System.Threading.PeriodicTimer", StringComparison.Ordinal) ||
+                typeFullName.StartsWith("System.Threading.CancellationTokenSource", StringComparison.Ordinal) ||
+                typeFullName.StartsWith("System.Threading.Tasks.Sources.ManualResetValueTaskSourceCore", StringComparison.Ordinal) ||
+                typeFullName.StartsWith("System.Runtime.CompilerServices.AsyncTaskMethodBuilder", StringComparison.Ordinal) ||
+                typeFullName.StartsWith("System.Runtime.CompilerServices.AsyncVoidMethodBuilder", StringComparison.Ordinal) ||
+                typeFullName.StartsWith("System.Runtime.CompilerServices.AsyncMethodBuilderCore", StringComparison.Ordinal) ||
+                typeFullName.StartsWith("System.ComponentModel.EventHandlerList", StringComparison.Ordinal) ||
+                typeFullName.StartsWith("System.Runtime.Loader.AssemblyLoadContext", StringComparison.Ordinal) ||
+                typeFullName.StartsWith("Microsoft.Win32.SystemEvents", StringComparison.Ordinal) ||
+                typeFullName.StartsWith("Microsoft.Extensions.", StringComparison.OrdinalIgnoreCase) ||
+                typeFullName.StartsWith("System.ServiceProcess.", StringComparison.Ordinal);
+        }
+
+        private static bool IsRelevantTaskField(FieldInfo f, Assembly? entryAsm, Assembly selfAsm, Dictionary<Assembly, bool> asmCache)
+        {
+            string name = f.Name;
+            if (name.IndexOf("continuation", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("state", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("action", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("timer", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("callback", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("result", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("mrvtsc", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+
+            Type ft = f.FieldType;
+            if (typeof(Delegate).IsAssignableFrom(ft))
+                return true;
+
+            return ShouldTraverseAssembly(ft.Assembly, entryAsm, selfAsm, asmCache);
+        }
+
         private int RunSensorDiscoveryBfs(
             Queue<KeyValuePair<object, string>> queue,
             HashSet<object> visited,
@@ -744,6 +959,9 @@ namespace FanControl.PumpPid
             long maxElapsedMs,
             int generation,
             DateTime nowUtc,
+            Assembly? entryAsm,
+            Assembly selfAsm,
+            Dictionary<Assembly, bool> asmCache,
             out bool hitTimeBudget,
             out bool wasTruncated)
         {
@@ -771,12 +989,54 @@ namespace FanControl.PumpPid
                     continue;
                 }
 
+                if (obj is Delegate rootDel)
+                {
+                    EnqueueDelegateTargets(rootDel, contextHint, queue, visited);
+                    continue;
+                }
+
                 if (IsSkippableObject(obj))
                     continue;
 
                 Type type = obj.GetType();
                 steps++;
                 string typeFullName = type.FullName ?? type.Name;
+
+                // Распаковываем WeakReference / WeakReference<T> (CommunityToolkit.Mvvm WeakReferenceMessenger, AssemblyLoadContext)
+                if (obj is WeakReference wr)
+                {
+                    try
+                    {
+                        object? target = wr.Target;
+                        if (target != null && !IsSkippableObject(target) && !visited.Contains(target))
+                        {
+                            queue.Enqueue(new KeyValuePair<object, string>(target, contextHint));
+                        }
+                    }
+                    catch { }
+                    continue;
+                }
+                if (type.IsGenericType && typeFullName.StartsWith("System.WeakReference`1", StringComparison.Ordinal))
+                {
+                    try
+                    {
+                        MethodInfo? tryGet = type.GetMethod("TryGetTarget", BindingFlags.Instance | BindingFlags.Public);
+                        if (tryGet != null)
+                        {
+                            object?[] args = new object?[] { null };
+                            if (Equals(tryGet.Invoke(obj, args), true) && args[0] != null)
+                            {
+                                object target = args[0]!;
+                                if (!IsSkippableObject(target) && !visited.Contains(target))
+                                {
+                                    queue.Enqueue(new KeyValuePair<object, string>(target, contextHint));
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                    continue;
+                }
 
                 // 1. Проверяем, является ли сам объект датчиком температуры
                 TryRegisterTempSensorObject(obj, type, typeFullName, contextHint, _sensorRegistry, generation, nowUtc);
@@ -788,7 +1048,12 @@ namespace FanControl.PumpPid
                     {
                         foreach (object? valItem in dict.Values)
                         {
-                            if (valItem != null && !IsSkippableObject(valItem) && !visited.Contains(valItem))
+                            if (valItem == null) continue;
+                            if (valItem is Delegate dVal)
+                            {
+                                EnqueueDelegateTargets(dVal, contextHint, queue, visited);
+                            }
+                            else if (!IsSkippableObject(valItem) && !visited.Contains(valItem))
                             {
                                 queue.Enqueue(new KeyValuePair<object, string>(valItem, contextHint));
                             }
@@ -800,7 +1065,12 @@ namespace FanControl.PumpPid
                     {
                         foreach (object? keyItem in dict.Keys)
                         {
-                            if (keyItem != null && !IsSkippableObject(keyItem) && !visited.Contains(keyItem))
+                            if (keyItem == null) continue;
+                            if (keyItem is Delegate dKey)
+                            {
+                                EnqueueDelegateTargets(dKey, contextHint, queue, visited);
+                            }
+                            else if (!IsSkippableObject(keyItem) && !visited.Contains(keyItem))
                             {
                                 queue.Enqueue(new KeyValuePair<object, string>(keyItem, contextHint));
                             }
@@ -815,6 +1085,12 @@ namespace FanControl.PumpPid
                         foreach (object? item in enumerable)
                         {
                             if (item == null) continue;
+                            if (item is Delegate dItem)
+                            {
+                                EnqueueDelegateTargets(dItem, contextHint, queue, visited);
+                                continue;
+                            }
+
                             Type itemType = item.GetType();
                             if (itemType.IsValueType &&
                                 (itemType.Name.IndexOf("KeyValuePair", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -834,7 +1110,11 @@ namespace FanControl.PumpPid
                                         kvVal = valF?.GetValue(item);
                                     }
 
-                                    if (kvVal != null && !IsSkippableObject(kvVal) && !visited.Contains(kvVal))
+                                    if (kvVal is Delegate dKv)
+                                    {
+                                        EnqueueDelegateTargets(dKv, contextHint, queue, visited);
+                                    }
+                                    else if (kvVal != null && !IsSkippableObject(kvVal) && !visited.Contains(kvVal))
                                     {
                                         queue.Enqueue(new KeyValuePair<object, string>(kvVal, contextHint));
                                     }
@@ -850,21 +1130,21 @@ namespace FanControl.PumpPid
                     catch { }
                 }
 
-                // 3. Обходим ТОЛЬКО поля (FieldInfo) доменных объектов и DI-контейнеров (НЕ вызывая геттеры свойств!)
-                bool canTraverseFields =
+                // 3. Обходим ТОЛЬКО поля (FieldInfo) доменных объектов, DI-контейнеров и .NET-мостов (НЕ вызывая геттеры свойств!)
+                bool isTaskBridge = false;
+                bool isAppDomainObj =
+                    ShouldTraverseAssembly(type.Assembly, entryAsm, selfAsm, asmCache) ||
                     typeFullName.StartsWith("FanControl", StringComparison.OrdinalIgnoreCase) ||
                     typeFullName.StartsWith("LibreHardwareMonitor", StringComparison.OrdinalIgnoreCase) ||
-                    typeFullName.StartsWith("OpenHardwareMonitor", StringComparison.OrdinalIgnoreCase) ||
-                    typeFullName.StartsWith("SimpleInjector", StringComparison.OrdinalIgnoreCase) ||
-                    typeFullName.StartsWith("Autofac", StringComparison.OrdinalIgnoreCase) ||
-                    typeFullName.StartsWith("Microsoft.Extensions", StringComparison.OrdinalIgnoreCase) ||
-                    typeFullName.StartsWith("System.Lazy", StringComparison.OrdinalIgnoreCase);
+                    typeFullName.StartsWith("OpenHardwareMonitor", StringComparison.OrdinalIgnoreCase);
+
+                bool canTraverseFields = isAppDomainObj || IsRuntimeBridgeType(typeFullName, out isTaskBridge);
 
                 if (canTraverseFields)
                 {
                     Type? curType = type;
                     int depth = 0;
-                    while (curType != null && curType != typeof(object) && depth < 5)
+                    while (curType != null && curType != typeof(object) && depth < 8)
                     {
                         depth++;
                         FieldInfo[] fields;
@@ -880,13 +1160,22 @@ namespace FanControl.PumpPid
                         foreach (FieldInfo f in fields)
                         {
                             Type ft = f.FieldType;
-                            if (ft.IsPrimitive || ft.IsEnum || ft == typeof(string) || typeof(Delegate).IsAssignableFrom(ft))
+                            if (ft.IsPrimitive || ft.IsEnum || ft == typeof(string))
+                                continue;
+
+                            if (isTaskBridge && !isAppDomainObj && !IsRelevantTaskField(f, entryAsm, selfAsm, asmCache))
                                 continue;
 
                             try
                             {
                                 object? child = f.GetValue(obj);
-                                if (child != null && !IsSkippableObject(child) && !visited.Contains(child))
+                                if (child == null) continue;
+
+                                if (child is Delegate childDel)
+                                {
+                                    EnqueueDelegateTargets(childDel, f.Name, queue, visited);
+                                }
+                                else if (!IsSkippableObject(child) && !visited.Contains(child))
                                 {
                                     queue.Enqueue(new KeyValuePair<object, string>(child, f.Name));
                                 }
@@ -902,30 +1191,37 @@ namespace FanControl.PumpPid
         }
 
         /// <summary>
-        /// Безопасный двухфазный полевой (Field-Only) сканер памяти с ограничением по времени (<= 35 мс)
+        /// Безопасный двухфазный полевой (Field-Only) сканер памяти с адаптивным бюджетом времени
         /// и очисткой фантомных/исчезнувших датчиков по поколениям (_discoveryGeneration).
-        /// Фаза 1: приоритетный обход живого графа FanControl.App и контейнера плагина (_container).
-        /// Фаза 2: дополнительный обход статических сервисов FanControl.* (выполняется только если Фаза 1 нашла < 3 датчиков или запрошен принудительный скан).
+        /// Фаза 1: приоритетный обход живого графа FanControl.App (WPF) и корней Windows Service (TimerQueue, SystemEvents, AppDomain, AssemblyLoadContext, ServiceBase).
+        /// Фаза 2: дополнительный обход статических полей сборок FanControl.*, EntryAssembly, LibreHardwareMonitor и DI-контейнеров.
         /// </summary>
         private void DiscoverInternalFanControlSensors(bool forceFullScan)
         {
             try
             {
                 var sw = Stopwatch.StartNew();
-                const long maxScanMs = 35L;
+                bool isColdDiscovery = _discoveredSensors.Count == 0 || forceFullScan;
+                long maxScanMs = isColdDiscovery ? 120L : 35L;
+                int phase1StepLimit = isColdDiscovery ? 6000 : 2500;
+                int phase2StepLimit = isColdDiscovery ? 3000 : 1500;
                 DateTime nowUtc = DateTime.UtcNow;
                 int generation = ++_discoveryGeneration;
 
                 var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
                 var primaryQueue = new Queue<KeyValuePair<object, string>>();
+                var asmCache = new Dictionary<Assembly, bool>();
                 Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
+                Assembly selfAsm = typeof(PumpPidPlugin).Assembly;
+                Assembly? entryAsm = null;
+                try { entryAsm = Assembly.GetEntryAssembly(); } catch { }
 
                 if (_container != null)
                 {
                     primaryQueue.Enqueue(new KeyValuePair<object, string>(_container, "container"));
                 }
 
-                // В сервисном режиме _logger (IPluginLogger) часто связан с DI-контейнером FanControl.Service
+                // В сервисном режиме _logger (IPluginLogger) может ссылаться на логгер/хост FanControl.Service
                 if (_logger != null)
                 {
                     primaryQueue.Enqueue(new KeyValuePair<object, string>(_logger, "logger"));
@@ -980,51 +1276,75 @@ namespace FanControl.PumpPid
 
                             if (appObj != null)
                             {
-                                EnqueueAppInstanceFields(appObj, primaryQueue);
+                                EnqueueAppInstanceFields(appObj, primaryQueue, visited);
                             }
                         }
                     }
                     catch { }
                 }
 
-                // Фаза 1B: Headless Windows Service корни (System.ServiceProcess.ServiceBase -> WindowsServiceLifetime / FanControl.Service -> IHost / IServiceProvider)
+                // Фаза 1B: Headless Windows Service корни для FanControl.Service (.NET 8/9/10 и .NET Framework 4.8)
+                // 1B-1: System.Threading.TimerQueue (активные Timer / System.Timers.Timer / PeriodicTimer / Task.Delay цикла опроса датчиков)
+                try
+                {
+                    Type? tqType = typeof(Timer).Assembly.GetType("System.Threading.TimerQueue", false);
+                    EnqueueStaticFieldsOfType(tqType, "timerQueue", primaryQueue, visited);
+                }
+                catch { }
+
+                // 1B-2: AppDomain.CurrentDomain / AppContext / Console делегаты (ProcessExit, AssemblyResolve, UnhandledException)
+                EnqueueDelegateFieldsOfObject(AppDomain.CurrentDomain, "appDomain", primaryQueue, visited);
+                EnqueueStaticFieldsOfType(typeof(AppContext), "appContext", primaryQueue, visited);
+                EnqueueStaticFieldsOfType(typeof(Console), "console", primaryQueue, visited);
+
+                // 1B-3: Microsoft.Win32.SystemEvents (PowerModeChanged — обработчик сна/пробуждения FanControl),
+                //       AssemblyLoadContext (загрузчик плагинов .NET 8) и System.ServiceProcess.ServiceBase
                 foreach (Assembly asm in assemblies)
                 {
                     string asmName = asm.GetName().Name ?? string.Empty;
-                    if (!asmName.StartsWith("System.ServiceProcess", StringComparison.OrdinalIgnoreCase))
-                        continue;
-
                     try
                     {
-                        Type? svcBaseType = asm.GetType("System.ServiceProcess.ServiceBase", false);
-                        if (svcBaseType != null)
+                        if (asmName.StartsWith("Microsoft.Win32.SystemEvents", StringComparison.OrdinalIgnoreCase) ||
+                            asmName.Equals("System", StringComparison.OrdinalIgnoreCase))
                         {
-                            foreach (FieldInfo sf in svcBaseType.GetFields(BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public))
+                            Type? sysEventsType = asm.GetType("Microsoft.Win32.SystemEvents", false);
+                            EnqueueStaticFieldsOfType(sysEventsType, "systemEvents", primaryQueue, visited);
+                        }
+
+                        if (asmName.StartsWith("System.Private.CoreLib", StringComparison.OrdinalIgnoreCase) ||
+                            asmName.StartsWith("System.Runtime.Loader", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Type? alcType = asm.GetType("System.Runtime.Loader.AssemblyLoadContext", false);
+                            if (alcType != null)
                             {
                                 try
                                 {
-                                    object? val = sf.GetValue(null);
-                                    if (val == null) continue;
-                                    if (val is Delegate del)
+                                    MethodInfo? getLc = alcType.GetMethod("GetLoadContext", BindingFlags.Static | BindingFlags.Public);
+                                    object? myLc = getLc?.Invoke(null, new object[] { selfAsm });
+                                    if (myLc != null && !IsSkippableObject(myLc) && !visited.Contains(myLc))
                                     {
-                                        if (del.Target != null && !IsSkippableObject(del.Target))
-                                        {
-                                            primaryQueue.Enqueue(new KeyValuePair<object, string>(del.Target, "serviceBase"));
-                                        }
-                                    }
-                                    else if (!IsSkippableObject(val))
-                                    {
-                                        primaryQueue.Enqueue(new KeyValuePair<object, string>(val, "serviceBase"));
+                                        primaryQueue.Enqueue(new KeyValuePair<object, string>(myLc, "pluginAlc"));
                                     }
                                 }
                                 catch { }
+
+                                EnqueueStaticFieldsOfType(alcType, "alc", primaryQueue, visited);
                             }
+                        }
+
+                        if (asmName.StartsWith("System.ServiceProcess", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Type? svcBaseType = asm.GetType("System.ServiceProcess.ServiceBase", false);
+                            EnqueueStaticFieldsOfType(svcBaseType, "serviceBase", primaryQueue, visited);
                         }
                     }
                     catch { }
                 }
 
-                int totalSteps = RunSensorDiscoveryBfs(primaryQueue, visited, 2500, sw, maxScanMs, generation, nowUtc, out bool hitTimeBudget, out bool phase1Truncated);
+                int initialRootCount = primaryQueue.Count;
+                int totalSteps = RunSensorDiscoveryBfs(
+                    primaryQueue, visited, phase1StepLimit, sw, maxScanMs, generation, nowUtc,
+                    entryAsm, selfAsm, asmCache, out bool hitTimeBudget, out bool phase1Truncated);
 
                 // Считаем, сколько датчиков увидено в текущем поколении на Фазе 1,
                 // и есть ли в реестре привязки не из текущего поколения (например, найденные ранее в Фазе 2).
@@ -1039,7 +1359,7 @@ namespace FanControl.PumpPid
                 bool ranPhase2 = false;
                 bool phase2Truncated = false;
 
-                // Фаза 2: добираем статические поля сборок FanControl.* и входной сборки (включая FanControl.Service),
+                // Фаза 2: добираем статические поля сборок FanControl.*, EntryAssembly, LibreHardwareMonitor и DI/MVVM-контейнеров,
                 // не вызывая произвольные геттеры свойств (backing-поля автосвойств уже входят в BindingFlags.NonPublic).
                 if (!hitTimeBudget && (seenInPhase1 < 3 || forceFullScan || hasUnseenRegistryBindings) && sw.ElapsedMilliseconds < maxScanMs)
                 {
@@ -1052,13 +1372,11 @@ namespace FanControl.PumpPid
                         _cachedFanControlStaticFields = null;
                     }
 
-                    // Кэшируем статические поля сборок FanControl.* и EntryAssembly, проверяя бюджет времени (<= 35 мс)
+                    // Кэшируем статические поля целевых сборок, проверяя бюджет времени
                     if (_cachedFanControlStaticFields == null)
                     {
                         var discoveredFields = new List<FieldInfo>();
                         bool cacheAbortedByBudget = false;
-                        Assembly? entryAsm = null;
-                        try { entryAsm = Assembly.GetEntryAssembly(); } catch { }
 
                         foreach (Assembly asm in assemblies)
                         {
@@ -1068,15 +1386,23 @@ namespace FanControl.PumpPid
                                 break;
                             }
 
+                            if (ReferenceEquals(asm, selfAsm))
+                                continue;
+
                             string asmName = asm.GetName().Name ?? string.Empty;
                             bool isEntry = entryAsm != null && ReferenceEquals(asm, entryAsm);
-                            bool isFanControlAsm = asmName.StartsWith("FanControl", StringComparison.OrdinalIgnoreCase) &&
-                                !asmName.Equals("FanControl.PumpPid", StringComparison.OrdinalIgnoreCase);
+                            bool isCandidateAsm =
+                                isEntry ||
+                                asmName.StartsWith("FanControl", StringComparison.OrdinalIgnoreCase) ||
+                                asmName.StartsWith("LibreHardwareMonitor", StringComparison.OrdinalIgnoreCase) ||
+                                asmName.StartsWith("OpenHardwareMonitor", StringComparison.OrdinalIgnoreCase) ||
+                                asmName.StartsWith("CommunityToolkit", StringComparison.OrdinalIgnoreCase) ||
+                                asmName.StartsWith("SimpleInjector", StringComparison.OrdinalIgnoreCase) ||
+                                asmName.StartsWith("Autofac", StringComparison.OrdinalIgnoreCase) ||
+                                asmName.StartsWith("DryIoc", StringComparison.OrdinalIgnoreCase);
 
-                            if (!isFanControlAsm && !isEntry)
-                            {
+                            if (!isCandidateAsm)
                                 continue;
-                            }
 
                             try
                             {
@@ -1099,13 +1425,14 @@ namespace FanControl.PumpPid
                                     }
 
                                     Type t = types[ti];
-                                    if (t == null || t.IsGenericTypeDefinition || t.Name.StartsWith("<", StringComparison.Ordinal))
+                                    if (t == null || t.IsGenericTypeDefinition ||
+                                        t.Name.IndexOf("PrivateImplementationDetails", StringComparison.Ordinal) >= 0)
                                         continue;
 
                                     foreach (FieldInfo sf in t.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
                                     {
                                         Type ft = sf.FieldType;
-                                        if (ft.IsPrimitive || ft.IsEnum || ft == typeof(string) || typeof(Delegate).IsAssignableFrom(ft))
+                                        if (ft.IsPrimitive || ft.IsEnum || ft == typeof(string))
                                             continue;
 
                                         discoveredFields.Add(sf);
@@ -1145,7 +1472,12 @@ namespace FanControl.PumpPid
                             try
                             {
                                 object? val = sf.GetValue(null);
-                                if (val != null && !IsSkippableObject(val))
+                                if (val == null) continue;
+                                if (val is Delegate del)
+                                {
+                                    EnqueueDelegateTargets(del, sf.Name, staticQueue, visited);
+                                }
+                                else if (!IsSkippableObject(val) && !visited.Contains(val))
                                 {
                                     staticQueue.Enqueue(new KeyValuePair<object, string>(val, sf.Name));
                                 }
@@ -1155,7 +1487,9 @@ namespace FanControl.PumpPid
 
                         if (!hitTimeBudget)
                         {
-                            totalSteps += RunSensorDiscoveryBfs(staticQueue, visited, 1500, sw, maxScanMs, generation, nowUtc, out bool hitPhase2Budget, out phase2Truncated);
+                            totalSteps += RunSensorDiscoveryBfs(
+                                staticQueue, visited, phase2StepLimit, sw, maxScanMs, generation, nowUtc,
+                                entryAsm, selfAsm, asmCache, out bool hitPhase2Budget, out phase2Truncated);
                             if (hitPhase2Budget) hitTimeBudget = true;
                         }
                     }
@@ -1209,12 +1543,24 @@ namespace FanControl.PumpPid
                 else if (_lastLoggedDiscoveredCount != 0)
                 {
                     _lastLoggedDiscoveredCount = 0;
+                    string fcAsms = string.Join(", ", assemblies
+                        .Select(a => a.GetName().Name ?? string.Empty)
+                        .Where(n => n.StartsWith("FanControl", StringComparison.OrdinalIgnoreCase) ||
+                                    n.StartsWith("LibreHardwareMonitor", StringComparison.OrdinalIgnoreCase))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Take(8));
                     _eventLogger?.LogEvent(
                         PidEventCategory.SettlingTime,
                         string.Format(
                             CultureInfo.InvariantCulture,
-                            "Sensor discovery: 0 temperature sensors found after {0} steps ({1} ms).",
-                            totalSteps, sw.ElapsedMilliseconds));
+                            "Sensor discovery: 0 temperature sensors found after {0} steps ({1} ms) [Host={2}, Service={3}, Roots={4}, Entry={5}, Asms={6}].",
+                            totalSteps,
+                            sw.ElapsedMilliseconds,
+                            _hostProcessName,
+                            _isServiceMode,
+                            initialRootCount,
+                            entryAsm?.GetName().Name ?? "(null)",
+                            string.IsNullOrEmpty(fcAsms) ? "(none)" : fcAsms));
                 }
             }
             catch
