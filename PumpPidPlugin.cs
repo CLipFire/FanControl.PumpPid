@@ -96,47 +96,66 @@ namespace FanControl.PumpPid
         public string Name { get; set; } = string.Empty;
         public bool IsCustom { get; set; }
 
+        private readonly object _bindingsLock = new object();
         private readonly List<SensorSourceBinding> _bindings = new List<SensorSourceBinding>();
         private float? _cachedValue;
         private DateTime _lastPollUtc = DateTime.MinValue;
 
-        public int BindingCount => _bindings.Count;
+        public int BindingCount
+        {
+            get
+            {
+                lock (_bindingsLock)
+                {
+                    return _bindings.Count;
+                }
+            }
+        }
 
         public bool HasBindingInGeneration(int generation)
         {
-            for (int i = 0; i < _bindings.Count; i++)
+            lock (_bindingsLock)
             {
-                if (_bindings[i].LastSeenGeneration == generation) return true;
+                for (int i = 0; i < _bindings.Count; i++)
+                {
+                    if (_bindings[i].LastSeenGeneration == generation) return true;
+                }
+                return false;
             }
-            return false;
         }
 
         public bool HasUnseenBinding(int generation)
         {
-            for (int i = 0; i < _bindings.Count; i++)
+            lock (_bindingsLock)
             {
-                if (_bindings[i].LastSeenGeneration < generation) return true;
+                for (int i = 0; i < _bindings.Count; i++)
+                {
+                    if (_bindings[i].LastSeenGeneration < generation) return true;
+                }
+                return false;
             }
-            return false;
         }
 
         public bool TouchBindingGeneration(object target, PropertyInfo valueProp, bool hasHardwareSensorType, int discoveryGeneration)
         {
-            for (int i = 0; i < _bindings.Count; i++)
+            lock (_bindingsLock)
             {
-                if (ReferenceEquals(_bindings[i].Target, target))
+                for (int i = 0; i < _bindings.Count; i++)
                 {
-                    _bindings[i].ValueProp = valueProp;
-                    _bindings[i].LastSeenGeneration = discoveryGeneration;
-                    if (hasHardwareSensorType)
+                    if (ReferenceEquals(_bindings[i].Target, target))
                     {
-                        _bindings[i].HasHardwareSensorType = true;
-                        IsCustom = false;
+                        _bindings[i].ValueProp = valueProp;
+                        _bindings[i].LastSeenGeneration = discoveryGeneration;
+                        if (hasHardwareSensorType)
+                        {
+                            _bindings[i].HasHardwareSensorType = true;
+                            IsCustom = false;
+                        }
+                        return true;
                     }
-                    return true;
                 }
+                return false;
             }
-            return false;
         }
 
         public void AddOrUpdateBinding(
@@ -148,55 +167,58 @@ namespace FanControl.PumpPid
             int discoveryGeneration,
             DateTime nowUtc)
         {
-            for (int i = 0; i < _bindings.Count; i++)
+            lock (_bindingsLock)
             {
-                if (ReferenceEquals(_bindings[i].Target, target))
-                {
-                    _bindings[i].ValueProp = valueProp;
-                    _bindings[i].LastSeenGeneration = discoveryGeneration;
-                    if (hasHardwareSensorType) _bindings[i].HasHardwareSensorType = true;
-                    return;
-                }
-            }
-
-            if (_bindings.Count >= 6)
-            {
-                // Сначала вытесняем привязки из прошлых поколений сканирования, затем — с самой старой активностью (LastActivityUtc),
-                // чтобы свежедобавленная привязка (AddedUtc = nowUtc) никогда не вытеснялась ошибочно.
-                int removeIdx = 0;
-                bool bestIsOldGen = false;
-                DateTime oldestActivity = DateTime.MaxValue;
                 for (int i = 0; i < _bindings.Count; i++)
                 {
-                    bool isOldGen = _bindings[i].LastSeenGeneration < discoveryGeneration;
-                    DateTime activity = _bindings[i].LastActivityUtc;
-                    if ((isOldGen && !bestIsOldGen) ||
-                        (isOldGen == bestIsOldGen && activity < oldestActivity))
+                    if (ReferenceEquals(_bindings[i].Target, target))
                     {
-                        bestIsOldGen = isOldGen;
-                        oldestActivity = activity;
-                        removeIdx = i;
+                        _bindings[i].ValueProp = valueProp;
+                        _bindings[i].LastSeenGeneration = discoveryGeneration;
+                        if (hasHardwareSensorType) _bindings[i].HasHardwareSensorType = true;
+                        return;
                     }
                 }
-                _bindings.RemoveAt(removeIdx);
-            }
 
-            _bindings.Add(new SensorSourceBinding
-            {
-                Target = target,
-                ValueProp = valueProp,
-                HasHardwareSensorType = hasHardwareSensorType,
-                AddedUtc = nowUtc,
-                LastSeenGeneration = discoveryGeneration
-            });
+                if (_bindings.Count >= 6)
+                {
+                    // Сначала вытесняем привязки из прошлых поколений сканирования, затем — с самой старой активностью (LastActivityUtc),
+                    // чтобы свежедобавленная привязка (AddedUtc = nowUtc) никогда не вытеснялась ошибочно.
+                    int removeIdx = 0;
+                    bool bestIsOldGen = false;
+                    DateTime oldestActivity = DateTime.MaxValue;
+                    for (int i = 0; i < _bindings.Count; i++)
+                    {
+                        bool isOldGen = _bindings[i].LastSeenGeneration < discoveryGeneration;
+                        DateTime activity = _bindings[i].LastActivityUtc;
+                        if ((isOldGen && !bestIsOldGen) ||
+                            (isOldGen == bestIsOldGen && activity < oldestActivity))
+                        {
+                            bestIsOldGen = isOldGen;
+                            oldestActivity = activity;
+                            removeIdx = i;
+                        }
+                    }
+                    _bindings.RemoveAt(removeIdx);
+                }
 
-            if (hasHardwareSensorType)
-            {
-                IsCustom = false;
-            }
-            if (!string.IsNullOrEmpty(candidateId) && (string.IsNullOrEmpty(Id) || hasHardwareSensorType))
-            {
-                Id = candidateId;
+                _bindings.Add(new SensorSourceBinding
+                {
+                    Target = target,
+                    ValueProp = valueProp,
+                    HasHardwareSensorType = hasHardwareSensorType,
+                    AddedUtc = nowUtc,
+                    LastSeenGeneration = discoveryGeneration
+                });
+
+                if (hasHardwareSensorType)
+                {
+                    IsCustom = false;
+                }
+                if (!string.IsNullOrEmpty(candidateId) && (string.IsNullOrEmpty(Id) || hasHardwareSensorType))
+                {
+                    Id = candidateId;
+                }
             }
         }
 
@@ -206,89 +228,95 @@ namespace FanControl.PumpPid
         /// </summary>
         public bool PruneStaleBindings(int currentGeneration, DateTime nowUtc, double staleDuplicateSeconds)
         {
-            for (int i = _bindings.Count - 1; i >= 0; i--)
+            lock (_bindingsLock)
             {
-                if (_bindings[i].LastSeenGeneration < currentGeneration)
+                for (int i = _bindings.Count - 1; i >= 0; i--)
                 {
-                    _bindings.RemoveAt(i);
-                }
-            }
-
-            if (_bindings.Count > 1)
-            {
-                bool hasFreshDynamic = false;
-                for (int i = 0; i < _bindings.Count; i++)
-                {
-                    if (_bindings[i].ChangeCount > 0 &&
-                        (nowUtc - _bindings[i].LastChangedUtc).TotalSeconds <= staleDuplicateSeconds)
+                    if (_bindings[i].LastSeenGeneration < currentGeneration)
                     {
-                        hasFreshDynamic = true;
-                        break;
+                        _bindings.RemoveAt(i);
                     }
                 }
 
-                if (hasFreshDynamic)
+                if (_bindings.Count > 1)
                 {
-                    for (int i = _bindings.Count - 1; i >= 0 && _bindings.Count > 1; i--)
+                    bool hasFreshDynamic = false;
+                    for (int i = 0; i < _bindings.Count; i++)
                     {
-                        if ((nowUtc - _bindings[i].LastActivityUtc).TotalSeconds > staleDuplicateSeconds)
+                        if (_bindings[i].ChangeCount > 0 &&
+                            (nowUtc - _bindings[i].LastChangedUtc).TotalSeconds <= staleDuplicateSeconds)
                         {
-                            _bindings.RemoveAt(i);
+                            hasFreshDynamic = true;
+                            break;
+                        }
+                    }
+
+                    if (hasFreshDynamic)
+                    {
+                        for (int i = _bindings.Count - 1; i >= 0 && _bindings.Count > 1; i--)
+                        {
+                            if ((nowUtc - _bindings[i].LastActivityUtc).TotalSeconds > staleDuplicateSeconds)
+                            {
+                                _bindings.RemoveAt(i);
+                            }
                         }
                     }
                 }
-            }
 
-            if (_bindings.Count == 0)
-            {
-                _cachedValue = null;
-                return false;
+                if (_bindings.Count == 0)
+                {
+                    _cachedValue = null;
+                    return false;
+                }
+                return true;
             }
-            return true;
         }
 
         public float? ReadValue()
         {
-            DateTime nowUtc = DateTime.UtcNow;
-            if ((nowUtc - _lastPollUtc).TotalMilliseconds < 120 && _cachedValue.HasValue)
+            lock (_bindingsLock)
             {
-                return _cachedValue;
-            }
-            _lastPollUtc = nowUtc;
-
-            SensorSourceBinding? bestDynamic = null;
-            float? bestDynamicVal = null;
-
-            SensorSourceBinding? bestFallback = null;
-            float? bestFallbackVal = null;
-
-            for (int i = _bindings.Count - 1; i >= 0; i--)
-            {
-                SensorSourceBinding b = _bindings[i];
-                float? v = b.PollValue(nowUtc);
-                if (!v.HasValue)
-                    continue;
-
-                if (b.ChangeCount > 0)
+                DateTime nowUtc = DateTime.UtcNow;
+                if ((nowUtc - _lastPollUtc).TotalMilliseconds < 120 && _cachedValue.HasValue)
                 {
-                    if (bestDynamic == null ||
-                        b.LastChangedUtc > bestDynamic.LastChangedUtc ||
-                        (b.LastChangedUtc == bestDynamic.LastChangedUtc && b.ChangeCount > bestDynamic.ChangeCount))
+                    return _cachedValue;
+                }
+                _lastPollUtc = nowUtc;
+
+                SensorSourceBinding? bestDynamic = null;
+                float? bestDynamicVal = null;
+
+                SensorSourceBinding? bestFallback = null;
+                float? bestFallbackVal = null;
+
+                for (int i = _bindings.Count - 1; i >= 0; i--)
+                {
+                    SensorSourceBinding b = _bindings[i];
+                    float? v = b.PollValue(nowUtc);
+                    if (!v.HasValue)
+                        continue;
+
+                    if (b.ChangeCount > 0)
                     {
-                        bestDynamic = b;
-                        bestDynamicVal = v;
+                        if (bestDynamic == null ||
+                            b.LastChangedUtc > bestDynamic.LastChangedUtc ||
+                            (b.LastChangedUtc == bestDynamic.LastChangedUtc && b.ChangeCount > bestDynamic.ChangeCount))
+                        {
+                            bestDynamic = b;
+                            bestDynamicVal = v;
+                        }
+                    }
+
+                    if (bestFallback == null || (b.HasHardwareSensorType && !bestFallback.HasHardwareSensorType))
+                    {
+                        bestFallback = b;
+                        bestFallbackVal = v;
                     }
                 }
 
-                if (bestFallback == null || (b.HasHardwareSensorType && !bestFallback.HasHardwareSensorType))
-                {
-                    bestFallback = b;
-                    bestFallbackVal = v;
-                }
+                _cachedValue = bestDynamicVal ?? bestFallbackVal;
+                return _cachedValue;
             }
-
-            _cachedValue = bestDynamicVal ?? bestFallbackVal;
-            return _cachedValue;
         }
     }
 
@@ -306,9 +334,15 @@ namespace FanControl.PumpPid
         private PumpPidConfigManager? _configManager;
         private IPluginSensorsContainer? _container;
 
+        private readonly object _discoveryStateLock = new object();
         private readonly Dictionary<string, DiscoveredTempSensor> _sensorRegistry =
             new Dictionary<string, DiscoveredTempSensor>(StringComparer.OrdinalIgnoreCase);
-        private readonly List<DiscoveredTempSensor> _discoveredSensors = new List<DiscoveredTempSensor>();
+        private volatile List<DiscoveredTempSensor> _discoveredSensors = new List<DiscoveredTempSensor>();
+        private int _discoveryInProgress;
+        private volatile bool _isClosed;
+        private volatile bool _pendingForceRescan;
+        private volatile bool _telemetryDirty;
+        private int _consecutiveEmptyScans;
         private DateTime _pluginStartUtc = DateTime.UtcNow;
         private DateTime _lastDiscoveryUtc = DateTime.MinValue;
         private DateTime _lastConfigPollUtc = DateTime.MinValue;
@@ -417,6 +451,8 @@ namespace FanControl.PumpPid
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void LoadCore(IPluginSensorsContainer _container)
         {
+            _isClosed = false;
+            _consecutiveEmptyScans = 0;
             this._container = _container;
             _lastDiscoveryUtc = DateTime.MinValue;
             _configManager?.CheckForExternalUpdates();
@@ -443,10 +479,76 @@ namespace FanControl.PumpPid
             }
         }
 
+        private void TriggerBackgroundDiscoveryIfDue(DateTime nowUtc, bool forceRescan, int currentSensorCount)
+        {
+            if (_isClosed)
+                return;
+
+            if (forceRescan)
+            {
+                _pendingForceRescan = true;
+            }
+
+            // Экспоненциальный backoff при пустом списке (3 -> 5 -> 10 -> 15 с), чтобы не нагружать службу;
+            // при наличии датчиков и потере — 3 с, в штатном режиме — 30 с (или мгновенно по forceRescan).
+            double discoveryIntervalSec;
+            if (currentSensorCount == 0)
+            {
+                int emptyRuns = Volatile.Read(ref _consecutiveEmptyScans);
+                if (emptyRuns <= 1) discoveryIntervalSec = 3.0;
+                else if (emptyRuns == 2) discoveryIntervalSec = 5.0;
+                else if (emptyRuns == 3) discoveryIntervalSec = 10.0;
+                else discoveryIntervalSec = 15.0;
+            }
+            else if (_isSensorLost || (nowUtc - _pluginStartUtc).TotalSeconds < 20.0)
+            {
+                discoveryIntervalSec = 3.0;
+            }
+            else
+            {
+                discoveryIntervalSec = 30.0;
+            }
+
+            bool due = _pendingForceRescan || (nowUtc - _lastDiscoveryUtc).TotalSeconds >= discoveryIntervalSec;
+            if (!due)
+                return;
+
+            // Single-flight: фоновый поток сканирования запускается не более одного экземпляра за раз,
+            // поэтому Update() никогда не блокируется на 80..120 мс.
+            if (Interlocked.CompareExchange(ref _discoveryInProgress, 1, 0) != 0)
+                return;
+
+            bool runForce = _pendingForceRescan;
+            _pendingForceRescan = false;
+            _lastDiscoveryUtc = nowUtc;
+
+            try
+            {
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        DiscoverInternalFanControlSensors(runForce);
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _discoveryInProgress, 0);
+                    }
+                });
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _discoveryInProgress, 0);
+            }
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void UpdateCore()
         {
-            if (_container == null || _configManager == null)
+            if (_container == null || _configManager == null || _isClosed)
                 return;
 
             DateTime nowUtc = DateTime.UtcNow;
@@ -472,17 +574,8 @@ namespace FanControl.PumpPid
                 }
             }
 
-            // Адаптивный интервал сканирования с бюджетом времени <= 35 мс:
-            // при старте, потере датчика или пустом списке — каждые 3 с; в штатном режиме — каждые 30 с (или мгновенно при изменении конфига).
-            double discoveryIntervalSec = (_discoveredSensors.Count == 0 || _isSensorLost || (nowUtc - _pluginStartUtc).TotalSeconds < 20.0)
-                ? 3.0
-                : 30.0;
-
-            if (forceRescan || (nowUtc - _lastDiscoveryUtc).TotalSeconds >= discoveryIntervalSec)
-            {
-                _lastDiscoveryUtc = nowUtc;
-                DiscoverInternalFanControlSensors(forceRescan);
-            }
+            List<DiscoveredTempSensor> sensorsSnapshot = _discoveredSensors;
+            TriggerBackgroundDiscoveryIfDue(nowUtc, forceRescan, sensorsSnapshot.Count);
 
             var cfg = _configManager.Current;
             float actualTemp = cfg.SetpointCelsius;
@@ -490,7 +583,7 @@ namespace FanControl.PumpPid
             bool hasValidTemp = false;
 
             // Строгий поиск ТОЛЬКО настроенного датчика (без молчаливого переключения на CPU/GPU при потере датчика ОЖ)
-            DiscoveredTempSensor? matched = FindMatchingSensor(cfg.SourceSensorId);
+            DiscoveredTempSensor? matched = FindMatchingSensor(cfg.SourceSensorId, sensorsSnapshot);
             float? sensorVal = matched?.ReadValue();
             if (matched != null && sensorVal.HasValue)
             {
@@ -613,29 +706,30 @@ namespace FanControl.PumpPid
 
             _pidOutputTempProxy?.SetOutput(outputPercent);
 
-            if (forceRescan || (nowUtc - _lastTelemetryWriteUtc).TotalSeconds >= 1.0)
+            if (forceRescan || _telemetryDirty || (nowUtc - _lastTelemetryWriteUtc).TotalSeconds >= 1.0)
             {
+                _telemetryDirty = false;
                 _lastTelemetryWriteUtc = nowUtc;
-                WriteLiveTelemetryStatus(actualTemp, activeSensorLabel, outputPercent, cfg);
+                WriteLiveTelemetryStatus(actualTemp, activeSensorLabel, outputPercent, cfg, sensorsSnapshot);
             }
         }
 
-        private DiscoveredTempSensor? FindMatchingSensor(string requestedKey)
+        private static DiscoveredTempSensor? FindMatchingSensor(string requestedKey, List<DiscoveredTempSensor> sensors)
         {
-            if (_discoveredSensors.Count == 0)
+            if (sensors.Count == 0)
                 return null;
 
             if (!string.IsNullOrWhiteSpace(requestedKey))
             {
                 // 1. Точное совпадение по Id или Name
-                var exact = _discoveredSensors.FirstOrDefault(s =>
+                var exact = sensors.FirstOrDefault(s =>
                     (string.Equals(s.Id, requestedKey, StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(s.Name, requestedKey, StringComparison.OrdinalIgnoreCase)) &&
                     s.ReadValue().HasValue);
                 if (exact != null) return exact;
 
                 // 2. Частичное вхождение в Name или Id
-                var partial = _discoveredSensors.FirstOrDefault(s =>
+                var partial = sensors.FirstOrDefault(s =>
                     ((s.Name != null && s.Name.IndexOf(requestedKey, StringComparison.OrdinalIgnoreCase) >= 0) ||
                      (s.Id != null && s.Id.IndexOf(requestedKey, StringComparison.OrdinalIgnoreCase) >= 0)) &&
                     s.ReadValue().HasValue);
@@ -648,7 +742,7 @@ namespace FanControl.PumpPid
                     string tailName = requestedKey.Substring(slashIdx + 1).Trim();
                     if (tailName.Length >= 4)
                     {
-                        var byTail = _discoveredSensors.FirstOrDefault(s =>
+                        var byTail = sensors.FirstOrDefault(s =>
                             string.Equals(s.Name, tailName, StringComparison.OrdinalIgnoreCase) &&
                             s.ReadValue().HasValue);
                         if (byTail != null) return byTail;
@@ -660,20 +754,20 @@ namespace FanControl.PumpPid
             }
 
             // Только если пользователь вообще не указал датчик — выбираем первый подходящий по умолчанию
-            var customFirst = _discoveredSensors.FirstOrDefault(s => s.IsCustom && s.ReadValue().HasValue);
+            var customFirst = sensors.FirstOrDefault(s => s.IsCustom && s.ReadValue().HasValue);
             if (customFirst != null) return customFirst;
 
             string[] priorityKeywords = new[] { "Core Average", "Time Avg", "Mix", "CPU", "/intelcpu/", "/amdcpu/", "Package", "GPU" };
             foreach (string kw in priorityKeywords)
             {
-                var fallback = _discoveredSensors.FirstOrDefault(s =>
+                var fallback = sensors.FirstOrDefault(s =>
                     ((s.Name != null && s.Name.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) ||
                      (s.Id != null && s.Id.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)) &&
                     s.ReadValue().HasValue);
                 if (fallback != null) return fallback;
             }
 
-            return _discoveredSensors.FirstOrDefault(s => s.ReadValue().HasValue);
+            return sensors.FirstOrDefault(s => s.ReadValue().HasValue);
         }
 
         /// <summary>
@@ -930,25 +1024,32 @@ namespace FanControl.PumpPid
                 typeFullName.StartsWith("System.ServiceProcess.", StringComparison.Ordinal);
         }
 
-        private static bool IsRelevantTaskField(FieldInfo f, Assembly? entryAsm, Assembly selfAsm, Dictionary<Assembly, bool> asmCache)
+        /// <summary>
+        /// Типовой фильтр для полей Task/Promise без привязки к приватным именам полей рантайма .NET:
+        /// исключаем шумные системные типы (ExecutionContext, TaskScheduler, Exception, WaitHandle и т.д.),
+        /// пропуская любые state-машины, делегаты, таймеры и объекты приложения независимо от версии .NET.
+        /// </summary>
+        private static bool IsExcludedTaskBridgeType(Type t)
         {
-            string name = f.Name;
-            if (name.IndexOf("continuation", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                name.IndexOf("state", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                name.IndexOf("action", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                name.IndexOf("timer", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                name.IndexOf("callback", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                name.IndexOf("result", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                name.IndexOf("mrvtsc", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (t == typeof(object))
+                return false;
+
+            if (typeof(Exception).IsAssignableFrom(t) ||
+                typeof(WaitHandle).IsAssignableFrom(t) ||
+                typeof(TaskScheduler).IsAssignableFrom(t) ||
+                typeof(SynchronizationContext).IsAssignableFrom(t))
             {
                 return true;
             }
 
-            Type ft = f.FieldType;
-            if (typeof(Delegate).IsAssignableFrom(ft))
-                return true;
-
-            return ShouldTraverseAssembly(ft.Assembly, entryAsm, selfAsm, asmCache);
+            string fn = t.FullName ?? t.Name;
+            return
+                fn.StartsWith("System.Threading.ExecutionContext", StringComparison.Ordinal) ||
+                fn.StartsWith("System.Threading.ManualResetEventSlim", StringComparison.Ordinal) ||
+                fn.StartsWith("System.Threading.CancellationToken", StringComparison.Ordinal) ||
+                fn.StartsWith("System.Threading.Tasks.TaskExceptionHolder", StringComparison.Ordinal) ||
+                fn.StartsWith("System.Security.", StringComparison.Ordinal) ||
+                fn.StartsWith("System.Diagnostics.StackTrace", StringComparison.Ordinal);
         }
 
         private int RunSensorDiscoveryBfs(
@@ -970,6 +1071,12 @@ namespace FanControl.PumpPid
             wasTruncated = false;
             while (queue.Count > 0 && steps < maxSteps)
             {
+                if (_isClosed)
+                {
+                    wasTruncated = true;
+                    return steps;
+                }
+
                 if ((steps & 31) == 0 && sw.ElapsedMilliseconds >= maxElapsedMs)
                 {
                     hitTimeBudget = true;
@@ -1163,7 +1270,7 @@ namespace FanControl.PumpPid
                             if (ft.IsPrimitive || ft.IsEnum || ft == typeof(string))
                                 continue;
 
-                            if (isTaskBridge && !isAppDomainObj && !IsRelevantTaskField(f, entryAsm, selfAsm, asmCache))
+                            if (isTaskBridge && !isAppDomainObj && IsExcludedTaskBridgeType(ft))
                                 continue;
 
                             try
@@ -1174,6 +1281,10 @@ namespace FanControl.PumpPid
                                 if (child is Delegate childDel)
                                 {
                                     EnqueueDelegateTargets(childDel, f.Name, queue, visited);
+                                }
+                                else if (isTaskBridge && !isAppDomainObj && IsExcludedTaskBridgeType(child.GetType()))
+                                {
+                                    continue;
                                 }
                                 else if (!IsSkippableObject(child) && !visited.Contains(child))
                                 {
@@ -1191,22 +1302,27 @@ namespace FanControl.PumpPid
         }
 
         /// <summary>
-        /// Безопасный двухфазный полевой (Field-Only) сканер памяти с адаптивным бюджетом времени
-        /// и очисткой фантомных/исчезнувших датчиков по поколениям (_discoveryGeneration).
+        /// Безопасный фоновый двухфазный полевой (Field-Only) сканер памяти (single-flight в ThreadPool)
+        /// с адаптивным бюджетом времени и очисткой фантомных/исчезнувших датчиков по поколениям (_discoveryGeneration).
         /// Фаза 1: приоритетный обход живого графа FanControl.App (WPF) и корней Windows Service (TimerQueue, SystemEvents, AppDomain, AssemblyLoadContext, ServiceBase).
         /// Фаза 2: дополнительный обход статических полей сборок FanControl.*, EntryAssembly, LibreHardwareMonitor и DI-контейнеров.
         /// </summary>
         private void DiscoverInternalFanControlSensors(bool forceFullScan)
         {
-            try
+            lock (_discoveryStateLock)
             {
-                var sw = Stopwatch.StartNew();
-                bool isColdDiscovery = _discoveredSensors.Count == 0 || forceFullScan;
-                long maxScanMs = isColdDiscovery ? 120L : 35L;
-                int phase1StepLimit = isColdDiscovery ? 6000 : 2500;
-                int phase2StepLimit = isColdDiscovery ? 3000 : 1500;
-                DateTime nowUtc = DateTime.UtcNow;
-                int generation = ++_discoveryGeneration;
+                if (_isClosed)
+                    return;
+
+                try
+                {
+                    var sw = Stopwatch.StartNew();
+                    bool isColdDiscovery = _discoveredSensors.Count == 0 || forceFullScan;
+                    long maxScanMs = isColdDiscovery ? 80L : 35L;
+                    int phase1StepLimit = isColdDiscovery ? 6000 : 2500;
+                    int phase2StepLimit = isColdDiscovery ? 3000 : 1500;
+                    DateTime nowUtc = DateTime.UtcNow;
+                    int generation = ++_discoveryGeneration;
 
                 var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
                 var primaryQueue = new Queue<KeyValuePair<object, string>>();
@@ -1515,6 +1631,8 @@ namespace FanControl.PumpPid
                 }
 
                 sw.Stop();
+                if (_isClosed)
+                    return;
 
                 var activeList = _sensorRegistry.Values
                     .Where(s => s.ReadValue().HasValue)
@@ -1522,10 +1640,12 @@ namespace FanControl.PumpPid
                     .ThenBy(s => s.Name, StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
-                _discoveredSensors.Clear();
+                _discoveredSensors = activeList;
+                _telemetryDirty = true;
+
                 if (activeList.Count > 0)
                 {
-                    _discoveredSensors.AddRange(activeList);
+                    Volatile.Write(ref _consecutiveEmptyScans, 0);
 
                     if (_lastLoggedDiscoveredCount != activeList.Count)
                     {
@@ -1540,31 +1660,37 @@ namespace FanControl.PumpPid
                                 activeList.Count, customCnt, hwCnt, totalSteps, sw.ElapsedMilliseconds));
                     }
                 }
-                else if (_lastLoggedDiscoveredCount != 0)
+                else
                 {
-                    _lastLoggedDiscoveredCount = 0;
-                    string fcAsms = string.Join(", ", assemblies
-                        .Select(a => a.GetName().Name ?? string.Empty)
-                        .Where(n => n.StartsWith("FanControl", StringComparison.OrdinalIgnoreCase) ||
-                                    n.StartsWith("LibreHardwareMonitor", StringComparison.OrdinalIgnoreCase))
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .Take(8));
-                    _eventLogger?.LogEvent(
-                        PidEventCategory.SettlingTime,
-                        string.Format(
-                            CultureInfo.InvariantCulture,
-                            "Sensor discovery: 0 temperature sensors found after {0} steps ({1} ms) [Host={2}, Service={3}, Roots={4}, Entry={5}, Asms={6}].",
-                            totalSteps,
-                            sw.ElapsedMilliseconds,
-                            _hostProcessName,
-                            _isServiceMode,
-                            initialRootCount,
-                            entryAsm?.GetName().Name ?? "(null)",
-                            string.IsNullOrEmpty(fcAsms) ? "(none)" : fcAsms));
+                    Interlocked.Increment(ref _consecutiveEmptyScans);
+
+                    if (_lastLoggedDiscoveredCount != 0)
+                    {
+                        _lastLoggedDiscoveredCount = 0;
+                        string fcAsms = string.Join(", ", assemblies
+                            .Select(a => a.GetName().Name ?? string.Empty)
+                            .Where(n => n.StartsWith("FanControl", StringComparison.OrdinalIgnoreCase) ||
+                                        n.StartsWith("LibreHardwareMonitor", StringComparison.OrdinalIgnoreCase))
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .Take(8));
+                        _eventLogger?.LogEvent(
+                            PidEventCategory.SettlingTime,
+                            string.Format(
+                                CultureInfo.InvariantCulture,
+                                "Sensor discovery: 0 temperature sensors found after {0} steps ({1} ms) [Host={2}, Service={3}, Roots={4}, Entry={5}, Asms={6}].",
+                                totalSteps,
+                                sw.ElapsedMilliseconds,
+                                _hostProcessName,
+                                _isServiceMode,
+                                initialRootCount,
+                                entryAsm?.GetName().Name ?? "(null)",
+                                string.IsNullOrEmpty(fcAsms) ? "(none)" : fcAsms));
+                    }
                 }
-            }
-            catch
-            {
+                }
+                catch
+                {
+                }
             }
         }
 
@@ -1585,6 +1711,66 @@ namespace FanControl.PumpPid
             return null;
         }
 
+        private static bool HasNonTempToken(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return false;
+
+            return
+                text.IndexOf("rpm", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("mhz", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("ghz", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("watt", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("volt", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("power", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("clock", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("load", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("usage", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("utilization", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("flow", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("l/h", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("l/min", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("pwm", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("duty", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("speed", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("current", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("percent", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("fps", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("vram", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("memory", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("fan", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("pump", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("%", StringComparison.Ordinal) >= 0;
+        }
+
+        private static bool HasExplicitTempHint(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return false;
+
+            return
+                text.IndexOf("temp", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("°c", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("celsius", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("thermal", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("water", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("coolant", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("liquid", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("tdie", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("tctl", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("hotspot", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("package", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("core", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("vrm", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("mos", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("chipset", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("ambient", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("nvme", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("ssd", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("cpu", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("gpu", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private void TryRegisterTempSensorObject(
             object obj,
             Type type,
@@ -1596,9 +1782,37 @@ namespace FanControl.PumpPid
         {
             try
             {
+                // Немедленно отбрасываем управляющие сенсоры плагинов (IPluginControlSensor)
+                if (obj is IPluginControlSensor)
+                    return;
+
                 string shortTypeName = type.Name ?? string.Empty;
 
-                // Не трогаем ViewModel и UI-классы, работаем только с самими объектами датчиков!
+                // Проверяем интерфейсы объекта: сразу отбрасываем вентиляторные/управляющие/кривые,
+                // и фиксируем явную реализацию ITempSensor в FanControl.Domain.
+                bool hasTempSensorInterface = false;
+                try
+                {
+                    Type[] ifaces = type.GetInterfaces();
+                    for (int ii = 0; ii < ifaces.Length; ii++)
+                    {
+                        string ifaceName = ifaces[ii].Name;
+                        if (ifaceName.IndexOf("IFanSensor", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            ifaceName.IndexOf("IControlSensor", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            ifaceName.IndexOf("IFanCurve", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            return;
+                        }
+                        if (ifaceName.IndexOf("ITempSensor", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            hasTempSensorInterface = true;
+                        }
+                    }
+                }
+                catch { }
+
+                // Не трогаем ViewModel, UI-классы, кривые и нетемпературные датчики (RPM/Power/Voltage/Flow/Load)
+                bool typeHasTemp = shortTypeName.IndexOf("Temp", StringComparison.OrdinalIgnoreCase) >= 0;
                 if (shortTypeName.IndexOf("ViewModel", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     shortTypeName.IndexOf("Window", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     shortTypeName.IndexOf("Control", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -1614,7 +1828,8 @@ namespace FanControl.PumpPid
                     shortTypeName.IndexOf("Trigger", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     shortTypeName.IndexOf("Flat", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     shortTypeName.IndexOf("Sync", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    shortTypeName.IndexOf("Command", StringComparison.OrdinalIgnoreCase) >= 0)
+                    shortTypeName.IndexOf("Command", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (!typeHasTemp && HasNonTempToken(shortTypeName)))
                 {
                     return;
                 }
@@ -1639,6 +1854,15 @@ namespace FanControl.PumpPid
                 bool isTemperature = false;
                 bool isCustomSensor = false;
                 bool hasHardwareSensorType = false;
+                string typeAsmName = type.Assembly.GetName().Name ?? string.Empty;
+                bool isCoreFanControlType =
+                    typeFullName.StartsWith("FanControl.Domain.", StringComparison.OrdinalIgnoreCase) ||
+                    typeFullName.StartsWith("FanControl.Service.", StringComparison.OrdinalIgnoreCase) ||
+                    typeFullName.StartsWith("FanControl.Application.", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(typeAsmName, "FanControl", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(typeAsmName, "FanControl.Domain", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(typeAsmName, "FanControl.Service", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(typeAsmName, "FanControl.Plugins", StringComparison.OrdinalIgnoreCase);
 
                 PropertyInfo? sensorTypeProp = FindPropertyAnywhere(type, "SensorType");
                 if (sensorTypeProp != null)
@@ -1657,20 +1881,38 @@ namespace FanControl.PumpPid
                 }
                 else
                 {
-                    bool looksLikeSensor =
-                        shortTypeName.IndexOf("Temp", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        shortTypeName.IndexOf("Sensor", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        shortTypeName.IndexOf("Mix", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        shortTypeName.IndexOf("TimeAverage", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        shortTypeName.IndexOf("Average", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        shortTypeName.IndexOf("Offset", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        shortTypeName.IndexOf("Custom", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        shortTypeName.IndexOf("File", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        contextHint.IndexOf("Temp", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        contextHint.IndexOf("Custom", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        contextHint.IndexOf("Mix", StringComparison.OrdinalIgnoreCase) >= 0;
+                    // Если объект пришёл из нетемпературного поля/коллекции (FanSensors, ControlSensors, PowerSensors и т.п.) — пропускаем
+                    bool contextHasTemp = contextHint.IndexOf("Temp", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!hasTempSensorInterface && !contextHasTemp &&
+                        (contextHint.IndexOf("Fan", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         contextHint.IndexOf("Control", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         contextHint.IndexOf("Curve", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         HasNonTempToken(contextHint)))
+                    {
+                        return;
+                    }
 
-                    if (!looksLikeSensor)
+                    bool looksLikeNativeCustom =
+                        hasTempSensorInterface ||
+                        (isCoreFanControlType &&
+                         (typeHasTemp ||
+                          shortTypeName.IndexOf("Sensor", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                          shortTypeName.IndexOf("Mix", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                          shortTypeName.IndexOf("TimeAverage", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                          shortTypeName.IndexOf("Average", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                          shortTypeName.IndexOf("Offset", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                          shortTypeName.IndexOf("Custom", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                          shortTypeName.IndexOf("File", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                          contextHasTemp ||
+                          contextHint.IndexOf("Custom", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                          contextHint.IndexOf("Mix", StringComparison.OrdinalIgnoreCase) >= 0));
+
+                    bool looksLikeThirdPartyTempPlugin =
+                        !looksLikeNativeCustom &&
+                        obj is IPluginSensor &&
+                        (contextHasTemp || typeHasTemp || shortTypeName.IndexOf("Thermal", StringComparison.OrdinalIgnoreCase) >= 0);
+
+                    if (!looksLikeNativeCustom && !looksLikeThirdPartyTempPlugin)
                         return;
 
                     isTemperature = true;
@@ -1721,6 +1963,25 @@ namespace FanControl.PumpPid
                     id.IndexOf("distance", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     return;
+                }
+
+                // Для датчиков без явного SensorType и не из ядра FanControl дополнительно проверяем,
+                // что имя/ID не относятся к RPM/Voltage/Power/Flow/Load и имеют температурный признак (или пришли из TempSensors).
+                if (!hasHardwareSensorType && !hasTempSensorInterface && !isCoreFanControlType)
+                {
+                    bool contextHasTemp = contextHint.IndexOf("Temp", StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool nameOrIdExplicitlyTemp =
+                        name.IndexOf("temp", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("°c", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("celsius", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.IndexOf("thermal", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        id.IndexOf("temp", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        id.IndexOf("thermal", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                    if (!nameOrIdExplicitlyTemp && (HasNonTempToken(name) || HasNonTempToken(id)))
+                        return;
+                    if (!contextHasTemp && !HasExplicitTempHint(name) && !HasExplicitTempHint(id))
+                        return;
                 }
 
                 if (id.StartsWith("/", StringComparison.Ordinal) ||
@@ -1774,7 +2035,7 @@ namespace FanControl.PumpPid
             }
         }
 
-        private void WriteLiveTelemetryStatus(float actualTemp, string activeSensorLabel, float outputPercent, PumpPidConfig cfg)
+        private void WriteLiveTelemetryStatus(float actualTemp, string activeSensorLabel, float outputPercent, PumpPidConfig cfg, List<DiscoveredTempSensor> sensorsSnapshot)
         {
             if (string.IsNullOrEmpty(_statusFilePath))
                 return;
@@ -1801,7 +2062,7 @@ namespace FanControl.PumpPid
                 sb.AppendLine($"  \"IsAutoMode\": {(cfg.IsAutoMode ? "true" : "false")},");
                 sb.AppendLine("  \"Sensors\": [");
 
-                var validSensors = _discoveredSensors
+                var validSensors = sensorsSnapshot
                     .Select(s => new { s.Id, s.Name, s.IsCustom, Val = s.ReadValue() })
                     .Where(x => x.Val.HasValue)
                     .ToList();
@@ -1837,13 +2098,17 @@ namespace FanControl.PumpPid
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void CloseCore()
         {
+            _isClosed = true;
+            _discoveredSensors = new List<DiscoveredTempSensor>();
             _eventLogger?.LogEvent(PidEventCategory.SettlingTime, "Plugin unloaded (Close).");
             _configManager?.Dispose();
             _configManager = null;
-            _cachedFanControlStaticFields = null;
-            _cachedAssemblyCount = -1;
-            _discoveredSensors.Clear();
-            _sensorRegistry.Clear();
+            lock (_discoveryStateLock)
+            {
+                _cachedFanControlStaticFields = null;
+                _cachedAssemblyCount = -1;
+                _sensorRegistry.Clear();
+            }
             _container = null;
         }
     }
